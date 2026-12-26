@@ -7,7 +7,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $repo = $env:GITHUB_REPOSITORY
 $versionPattern = '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 $requested = $env:REQUESTED_VERSION
-$bump = $env:RELEASE_BUMP
+$bump = 'patch'
 $runNumber = $env:GITHUB_RUN_NUMBER
 $nightly = $env:GITHUB_EVENT_NAME -ceq 'schedule'
 
@@ -18,9 +18,6 @@ if ($env:GITHUB_REF -cne 'refs/heads/main' -or $runNumber -notmatch '^[1-9][0-9]
 if (($requested -or $Publish) -and $requested -cnotmatch "^$versionPattern\z") {
     throw 'Use a stable version such as 0.1.0.'
 }
-if ($bump -eq 'conflict') { throw 'Choose either release:minor or release:major.' }
-if ($bump -and $bump -notin @('patch', 'minor', 'major')) { throw 'Invalid release bump.' }
-
 $sourceCommit = git rev-parse HEAD
 $releaseJson = gh api "repos/$repo/releases?per_page=100" --paginate --slurp
 $releases = ($releaseJson -join "`n") | ConvertFrom-Json -NoEnumerate
@@ -59,6 +56,26 @@ foreach ($page in $releases) {
 if ($ownRelease -and !$ownRelease.draft) {
     Write-Host "$($ownRelease.tag_name) is already published."
     return
+}
+if (!$ownRelease -and !$Publish -and $env:GITHUB_EVENT_NAME -ceq 'push') {
+    # A push is trusted, but only an exact PR merge into main can request an immediate release.
+    $pullRequest = $null
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        if ($attempt -gt 0) { Start-Sleep -Seconds 2 }
+        $pulls = gh api "repos/$repo/commits/$sourceCommit/pulls" --paginate --jq '.[]'
+        $pullRequest = $pulls | ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object {
+            $_.merged_at -and $_.base.ref -ceq 'main' -and $_.merge_commit_sha -ceq $sourceCommit
+        } | Select-Object -First 1
+        if ($pullRequest) { break }
+    }
+    $minor = 'release:minor' -in $pullRequest.labels.name
+    $major = 'release:major' -in $pullRequest.labels.name
+    if ($minor -and $major) { throw 'Choose either release:minor or release:major.' }
+    if (!$minor -and !$major) {
+        Write-Host 'No minor or major release label for this merge. Waiting for the nightly release.'
+        return
+    }
+    $bump = if ($major) { 'major' } else { 'minor' }
 }
 if ($nightly -and !$Publish -and $sourceCommit -ceq $lastPublishedCommit) {
     Write-Host "Skipping nightly release: main is unchanged since v$highestPublished."

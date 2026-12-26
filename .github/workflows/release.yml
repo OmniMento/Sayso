@@ -4,9 +4,8 @@ on:
   schedule:
     - cron: '0 2 * * *'
       timezone: Europe/Berlin
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
   workflow_dispatch:
     inputs:
       version:
@@ -25,27 +24,17 @@ on:
 permissions:
   contents: read
 
-env:
-  RELEASE_BUMP: >-
-    ${{ contains(github.event.pull_request.labels.*.name, 'release:minor') &&
-        contains(github.event.pull_request.labels.*.name, 'release:major') && 'conflict' ||
-        contains(github.event.pull_request.labels.*.name, 'release:major') && 'major' ||
-        contains(github.event.pull_request.labels.*.name, 'release:minor') && 'minor' ||
-        'patch' }}
-
 jobs:
   release:
     name: Publish Windows release
     permissions:
       contents: write
       actions: read
+      pull-requests: read
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' ||
-       (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true &&
-        github.event.pull_request.merge_commit_sha != '' &&
-        (contains(github.event.pull_request.labels.*.name, 'release:minor') ||
-         contains(github.event.pull_request.labels.*.name, 'release:major'))) ||
+       (github.event_name == 'push' && !github.event.deleted) ||
         (github.event_name == 'workflow_dispatch' && inputs.publish))
     concurrency:
       group: sayso-windows-release
@@ -56,9 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          # Build the merge commit for labeled PRs, or main's snapshot for other runs.
-          # Never check out the PR head here.
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Choose release version
         id: release
