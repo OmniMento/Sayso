@@ -1,0 +1,65 @@
+name: Sign Windows executable
+description: Submit one Windows executable to SignPath and verify its Authenticode signature
+inputs:
+  file:
+    description: Path to the executable to sign in place
+    required: true
+  configuration:
+    description: SignPath artifact configuration slug
+    required: true
+  version:
+    description: Three-part Windows package version
+    required: true
+  organization-id:
+    description: SignPath organization ID
+    required: true
+  api-token:
+    description: SignPath submitter API token
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check SignPath configuration
+      shell: pwsh
+      env:
+        SIGNPATH_ORGANIZATION_ID: ${{ inputs.organization-id }}
+        SIGNPATH_API_TOKEN: ${{ inputs.api-token }}
+      run: |
+        if (!$env:SIGNPATH_ORGANIZATION_ID -or !$env:SIGNPATH_API_TOKEN) {
+          throw 'Configure SIGNPATH_ORGANIZATION_ID and SIGNPATH_API_TOKEN in the public-release environment.'
+        }
+    - name: Upload unsigned executable
+      id: unsigned
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: unsigned-${{ inputs.configuration }}-${{ github.run_attempt }}
+        path: ${{ inputs.file }}
+        if-no-files-found: error
+        retention-days: 3
+    - name: Request SignPath signature
+      uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+      with:
+        api-token: ${{ inputs.api-token }}
+        organization-id: ${{ inputs.organization-id }}
+        project-slug: sayso
+        signing-policy-slug: release-signing
+        artifact-configuration-slug: ${{ inputs.configuration }}
+        github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+        wait-for-completion-timeout-in-seconds: '3600'
+        output-artifact-directory: ${{ runner.temp }}/signed-${{ inputs.configuration }}
+        parameters: |
+          version: "${{ inputs.version }}.0"
+    - name: Verify and replace the executable
+      shell: pwsh
+      env:
+        UNSIGNED_FILE: ${{ inputs.file }}
+        SIGNED_DIRECTORY: ${{ runner.temp }}/signed-${{ inputs.configuration }}
+      run: |
+        $file = Join-Path $env:SIGNED_DIRECTORY (Split-Path -Leaf $env:UNSIGNED_FILE)
+        $signature = Get-AuthenticodeSignature -LiteralPath $file
+        if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+            !$signature.TimeStamperCertificate -or
+            $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'SignPath Foundation') {
+          throw "$file must have a valid timestamped SignPath Foundation signature (status: $($signature.Status))."
+        }
+        Copy-Item -LiteralPath $file -Destination $env:UNSIGNED_FILE -Force

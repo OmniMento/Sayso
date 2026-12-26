@@ -3,7 +3,7 @@
   <h1>Sayso</h1>
   <p><strong>Speak. Review. Paste.</strong></p>
   <p>Local Whisper dictation with optional text cleanup and keyboard-first review.</p>
-  <p><a href="https://github.com/OmniMento/Sayso/releases">Windows downloads</a> · <a href="#development-install">Development install</a> · <a href="#publishing-a-windows-release">Publishing</a></p>
+  <p><a href="https://github.com/OmniMento/Sayso/releases">Windows downloads</a> · <a href="#development-install">Development install</a> · <a href="#publishing-a-windows-release">Publishing</a> · <a href="#code-signing-policy">Code signing policy</a></p>
 </div>
 
 Sayso stays in the background until you dictate, then opens an editable
@@ -95,6 +95,23 @@ and **Details → Sayso.exe**. The raw build above isn't managed by the updater.
 This repository builds the app and publishes the installer and notes to
 [GitHub Releases](https://github.com/OmniMento/Sayso/releases).
 
+### Code signing policy
+
+For signed Windows releases: Free code signing provided by
+[SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Committer, reviewer, and signing approver: the
+  [repository owner](https://github.com/OmniMento).
+- Privacy: Sayso transcribes microphone recordings locally. It checks for
+  updates on GitHub and downloads the configured Whisper model from
+  Hugging Face if it is missing. Optional text cleanup is off by default;
+  when enabled, Sayso sends transcript text to the configured cleanup
+  endpoint. Remote cleanup requires explicit opt-in. The
+  [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)
+  and [Hugging Face](https://huggingface.co/privacy) privacy policies apply
+  to their respective services.
+
 ### GitHub setup (once)
 
 1. Go to **Settings → Environments** and create
@@ -107,6 +124,36 @@ This repository builds the app and publishes the installer and notes to
    **Code Test** and **Test Build**, and block force pushes and branch deletion.
 3. Under **Issues → Labels**, the repo should have `release:minor`
    and `release:major`. These labels can be reused across PRs.
+
+### Enable Windows signing
+
+1. [Apply to SignPath Foundation](https://signpath.org/apply) with the
+   public repository and a published Windows installer. Review the
+   [Foundation terms](https://signpath.org/terms), including MFA and manual
+   approval. Wait for the Foundation to approve Sayso and provide a signing
+   certificate.
+2. In SignPath, link project `sayso` to `OmniMento/Sayso` using its
+   [GitHub.com trusted build system](https://docs.signpath.io/trusted-build-systems/github).
+   Configure `release-signing` to use the Foundation certificate. Enable
+   **Verify origin**, allow only `main`, and require manual approval.
+   Assign the maintainer as approver and use a separate submitter API token
+   for the release workflow.
+   Add artifact configurations `sayso-app` and `sayso-setup` using the
+   [corresponding XML files](.github/signpath).
+3. In GitHub's `public-release` environment, add the variable
+   `SIGNPATH_ORGANIZATION_ID` and the secret `SIGNPATH_API_TOKEN`. Once
+   those are set, add `SIGNPATH_ENABLED` with value `true` to enable signing.
+   Until enabled, public releases remain unsigned.
+4. Run **Windows release** from `main`. In SignPath, review and approve
+   two requests for the same run: `sayso-app` before packaging and
+   `sayso-setup` after packaging. The workflow waits up to an hour for each
+   approval. Releases with signing enabled fail instead of publishing if
+   signing or signature verification fails. PR and preview builds remain
+   unsigned.
+
+SignPath signs the Sayso application and the public installer wrapper. The
+embedded Velopack installer and other upstream binaries retain their
+upstream signing status.
 
 ### Build and publish
 
@@ -141,8 +188,9 @@ updates silently at launch and install them the next time Sayso starts. The
 checkbox saves `[updates].automatic` in `config.toml` and defaults to off.
 An unavailable release feed does not stop the app from starting.
 
-While signing is deferred, the updater downloads from the official GitHub
-repository over HTTPS and checks the package against the release feed.
+The updater downloads from the official GitHub repository over HTTPS and
+checks the package against the release feed. Authenticode signing covers
+the Windows executables; it does not sign the release feed itself.
 Install the latest `Sayso-Setup.exe` once if you're using `v0.0.4` or earlier.
 Settings and model weights stay in
 `%LOCALAPPDATA%\Sayso`.
