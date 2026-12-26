@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Sayso — Script Ripple</title>
+  <defs>
+    <linearGradient id="purple" x2="100%" y2="100%">
+      <stop stop-color="#6426C9"/>
+      <stop offset="1" stop-color="#1D0857"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#purple)"/>
+  <rect x="4" y="4" width="120" height="120" rx="29" fill="none" stroke="#FFF" stroke-opacity=".19" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M27 86c16 0 24-14 24-26s-7-21-18-21m-6 36c9 0 14-7 14-15s-4-12-10-12" stroke="#ACF4E7" stroke-width="6"/>
+    <path d="M64 45h34M64 61h27M64 77h34" stroke="#FFF" stroke-width="8"/>
+  </g>
+</svg>

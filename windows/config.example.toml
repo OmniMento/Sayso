@@ -1,0 +1,34 @@
+# Sayso settings. Restart Sayso after editing this file.
+
+[updates]
+automatic = false # When enabled, download silently and install on the next launch.
+
+[hotkeys]
+enabled = true
+start = "Alt+Y"
+stop = "Alt+Y" # Same as start to use one shortcut for both.
+abort = "Ctrl+Y"
+
+[audio]
+# Omit device to use the system default.
+# device = 1
+max_duration_seconds = 120
+
+[asr]
+provider = "faster_whisper"
+model = "large-v3-turbo" # A faster-whisper model name or Hugging Face repository ID.
+device = "cpu" # Use "cuda" with the required NVIDIA runtime libraries.
+language = "auto"
+cache_dir = "models" # Stored beside this config; kept across app updates.
+idle_timeout_seconds = 600 # Unload Whisper after this much idle time; 0 keeps it loaded.
+
+[cleanup]
+# Change enabled to true and uncomment the settings for your backend.
+enabled = false
+# provider = "openai" # OpenAI-compatible API.
+# endpoint = "http://127.0.0.1:1234/v1/chat/completions"
+# model = "your-model-id"
+# system_prompt = "Clean up the dictated text. Preserve its language and meaning. Return only the edited text."
+# auth_mode = "none" # Also supports "bearer" or "api-key".
+# auth_env = "SAYSO_API_KEY" # Name of the environment variable containing the key.
+# allow_remote = true # Required for non-loopback URLs.

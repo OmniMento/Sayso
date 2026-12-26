@@ -1,0 +1,54 @@
+name: Windows installer
+description: Build an unsigned Windows installer
+inputs:
+  version:
+    description: Three-part Windows package version
+    required: true
+  run-tests:
+    description: Run the test suite before packaging
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7.1.0
+      with:
+        python-version-file: .python-version
+    - uses: actions/setup-dotnet@v6.1.0
+      with:
+        dotnet-version: '10.0.x'
+    - name: Prepare the build environment
+      shell: pwsh
+      env:
+        RUN_TESTS: ${{ inputs.run-tests }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        python -m venv .venv
+        $requirements = @('-r', 'requirements-build.txt')
+        if ($env:RUN_TESTS -eq 'true') { $requirements += @('-r', 'requirements-dev.txt') }
+        .\.venv\Scripts\python.exe -m pip install @requirements
+    - name: Test Sayso
+      if: inputs.run-tests == 'true'
+      shell: pwsh
+      run: .\.venv\Scripts\python.exe -m pytest -q
+    - name: Package Sayso
+      shell: pwsh
+      env:
+        SAYSO_VERSION: ${{ inputs.version }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        .\build-windows.ps1 -Version $env:SAYSO_VERSION
+        dotnet tool install --global vpk --version 1.2.161
+        vpk pack --packId OmniMento.Sayso --packTitle Sayso --packAuthors OmniMento `
+          --packVersion $env:SAYSO_VERSION --packDir dist/Sayso --mainExe Sayso.exe `
+          --icon assets/sayso.ico --splashImage assets/sayso.png --runtime win-x64 --channel win --delta None `
+          --noPortable --instLocation PerUser --outputDir Releases
+        $setup = @(Get-ChildItem -LiteralPath Releases -Filter '*-Setup.exe' -File)
+        if ($setup.Count -ne 1) { throw 'Expected one Windows installer.' }
+        # Velopack accepts a custom install directory at runtime, not at pack time.
+        $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        $icon = (Resolve-Path 'assets\sayso.ico').Path
+        $source = (Resolve-Path 'windows\SaysoSetup.cs').Path
+        & $compiler /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll `
+          "/win32icon:$icon" "/resource:$($setup[0].FullName),VelopackSetup" `
+          "/out:$(Join-Path $setup[0].DirectoryName 'Sayso-Setup.exe')" $source
+        Remove-Item -LiteralPath $setup[0].FullName

@@ -1,0 +1,376 @@
+<div align="center">
+  <img src="assets/sayso.png" alt="Sayso logo" width="112">
+  <h1>Sayso</h1>
+  <p><strong>Speak. Review. Paste.</strong></p>
+  <p>Local Whisper dictation with optional text cleanup and keyboard-first review.</p>
+  <p><a href="https://github.com/OmniMento/Sayso/releases">Windows downloads</a> · <a href="#development-install">Development install</a> · <a href="#publishing-a-windows-release">Publishing</a></p>
+</div>
+
+Sayso stays in the background until you dictate, then opens an editable
+review. It copies text only when you ask and never pastes for you.
+
+| Shortcut | Action |
+| --- | --- |
+| **Alt+Y** | Start or stop recording |
+| **Ctrl+Y** | Abort |
+| **Ctrl+A → Ctrl+C → Esc** | Copy the review and return to the previous app |
+
+The [Sayso assets](assets/) include the logo as SVG and PNG, a
+[GitHub social preview](assets/github-social.png), and a
+[Windows and installer icon](assets/sayso.ico).
+
+## Development install
+
+From this folder, use Python 3.14 with Tkinter. GitHub Actions uses the same
+version from `.python-version`. Python 3.15 needs a Windows wheel for
+ONNX Runtime, which `faster-whisper` requires. On Debian/Ubuntu,
+install `python3-tk`, `python3-venv`, and `libportaudio2` with your package
+manager. On macOS, the python.org distribution includes Tk; on Windows, keep
+the Python installer's Tcl/Tk option enabled. The `sounddevice` wheels
+include PortAudio on Windows and macOS.
+
+**Windows (PowerShell)**
+
+```powershell
+py -3.14 --version
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item config.example.toml config.toml
+```
+
+**macOS / Linux**
+
+```sh
+python3.14 --version
+python3.14 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp config.example.toml config.toml
+```
+
+Set `[cleanup].enabled = false` for a first run using raw Whisper text, or
+configure a cleanup server. Start the app:
+
+```powershell
+.\.venv\Scripts\python.exe -m voice_input --config config.toml
+```
+
+```sh
+.venv/bin/python -m voice_input --config config.toml
+```
+
+The default config path is `config.toml` in the launch directory. For the
+multilingual preset, copy `config.qwen.example.toml` to `config.toml` instead.
+
+### Local Windows executable build
+
+Extract the whole `Sayso` folder to a location you plan to keep and open
+`Sayso.exe`. There is no installer. To build it from this checkout:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+powershell -ExecutionPolicy RemoteSigned -File .\build-windows.ps1
+.\dist\Sayso\Sayso.exe
+```
+
+On first launch, Sayso copies its [Windows example](windows/config.example.toml)
+to `%LOCALAPPDATA%\Sayso\config.toml` if the file is missing. Cleanup is off by
+default. Edit that file to choose your Whisper model and configure a cleanup
+backend, then restart Sayso. Replacing the executable does not replace the
+config. To keep settings from an older build, copy your existing `config.toml`
+to this location before first launch, or pass `--config` to use it for a
+specific launch. Automatic sign-in launches use the per-user config.
+
+The first launch registers **Sayso** under **Task Manager → Startup apps**
+for the current user, without admin rights. Use that page to disable or
+re-enable it. If you move the portable folder, launch Sayso once in the new
+location to update its automatic entry. Look for **Sayso** in the Windows
+notification area (check the **^** hidden-icons menu). Click it to open Sayso.
+Closing the main window sends Sayso back to the background. Right-click the icon
+to see the Whisper model status or choose **Quit Sayso** to exit. The app also appears under
+**Processes → Sayso** (check **Background processes** when its window is hidden)
+and **Details → Sayso.exe**. The raw build above isn't managed by the updater.
+
+## Publishing a Windows release
+
+This repository builds the app and publishes the installer and notes to
+[GitHub Releases](https://github.com/OmniMento/Sayso/releases).
+
+### GitHub setup (once)
+
+1. Go to **Settings → Environments** and create
+   `public-release`. Under **Deployment branches and tags**, allow only the
+   `main` branch. The workflow uses its built-in GitHub token to publish.
+2. In **Settings → Rules → Rulesets**, create an active branch ruleset for
+   `main`. Enable **Require a pull request before merging** and leave the
+   bypass list empty, so direct pushes are blocked for admins too. For a
+   solo repo you can leave required approvals at zero. Require both
+   **Code Test** and **Test Build**, and block force pushes and branch deletion.
+3. Under **Issues → Labels**, the repo should have `release:minor`
+   and `release:major`. These labels can be reused across PRs.
+
+### Build and publish
+
+- Open a PR targeting `main`. Each push runs the full suite in **Code Test**.
+  After it passes, the separate **Test Build** job verifies
+  that Sayso packages successfully by building a temporary unsigned
+   installer. Find it under **Artifacts** on the workflow run.
+- Ordinary merges wait for the nightly **Windows release** at 02:00
+  Europe/Berlin. It builds `main` with all changes merged by then and publishes
+  one patch release (for example, `v1.4.7` → `v1.4.8`). If `main` is still at
+  the commit used for the latest published release, it skips the build and
+  leaves the version unchanged.
+- To publish as soon as a PR merges, add `release:minor` or `release:major`
+  in the PR sidebar before merging. From `v1.4.7`, those labels give `v1.5.0`
+  and `v2.0.0`, respectively. Applying both labels fails the check.
+- The first patch in this repository is `v0.0.5`, continuing the existing
+  version sequence. Each release uploads `Sayso-Setup.exe`, the Velopack feed,
+  and the full update package to a draft before publishing it.
+- To run a private test build manually, use **Actions → Windows preview →
+  Run workflow** on `main`. To choose a public version and write release notes, use
+  **Actions → Windows release → Run workflow** on `main` and enable
+  **publish**. If publishing fails,
+  use **Re-run failed jobs** on that run to resume its draft. If a newer
+  version has already shipped, release from current `main` instead.
+  If you edit release notes, keep the `sayso-release-source`
+  and `sayso-release-run` comments so the workflow can recognize the release.
+
+When you open Sayso from the tray, the main window checks for updates. If a
+newer version is available, click **Update** to see the download progress and
+restart into the new version. Check **Automatically update Sayso** to download
+updates silently at launch and install them the next time Sayso starts. The
+checkbox saves `[updates].automatic` in `config.toml` and defaults to off.
+An unavailable release feed does not stop the app from starting.
+
+While signing is deferred, the updater downloads from the official GitHub
+repository over HTTPS and checks the package against the release feed.
+Install the latest `Sayso-Setup.exe` once if you're using `v0.0.4` or earlier.
+Settings and model weights stay in
+`%LOCALAPPDATA%\Sayso`.
+
+## Whisper and microphone
+
+The presets use [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+directly from Python. On launch the app loads the model on a background
+worker, downloading it to the Hugging Face cache if needed. Recording
+shortcuts become active once loading finishes. If the model needs to be
+downloaded, a setup window shows the download size and progress, then closes
+when setup finishes. By default the worker unloads the model after 10 minutes
+without transcribing to free memory. The next recording starts normally, but its
+transcription takes longer while the model loads from disk. The cached model
+works offline after the initial download, which may take several minutes.
+
+```toml
+[asr]
+provider = "faster_whisper"
+# model = "large-v3-turbo" # Default if omitted.
+device = "cpu"
+language = "auto"
+idle_timeout_seconds = 600 # 0 keeps the model loaded.
+```
+
+`language = "auto"` detects the spoken language; set a language code such
+as `"en"` to fix it. Set `device = "cuda"` to use an NVIDIA GPU with the
+[CUDA libraries required by CTranslate2](https://opennmt.net/CTranslate2/installation.html).
+CPU mode does not require those libraries. The model is cached under the
+Hugging Face Hub cache (`HF_HUB_CACHE`, default `~/.cache/huggingface/hub`).
+Set `[asr].cache_dir = "models"` to store the cache next to your config
+instead. Relative paths are resolved from the config file's directory.
+This caches the model weights, not the recordings.
+Set `[asr].idle_timeout_seconds` to change how long Whisper stays in memory
+(0–86400 seconds). The Windows tray greys out the model after it unloads.
+
+The app removes the temporary WAV and any job output on completion, abort,
+and orderly shutdown. A crash or forced termination can leave temporary job
+files behind. The app keeps the reviewed text in memory and doesn't save a
+transcript history.
+
+### Existing Whisper CLI configurations
+
+The `whisper_cli` provider remains available for an existing
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) installation:
+
+```toml
+[asr]
+provider = "whisper_cli"
+argv = ["whisper-cli", "-m", "./models/ggml-base.en.bin", "-l", "en", "-f", "{audio}", "-otxt", "-of", "{output_dir}/transcript"]
+timeout_seconds = 180
+transcript_source = "file"
+transcript_file = "transcript.txt"
+```
+
+The CLI runs directly with the given argument list and the config file's
+directory as its working directory. Keep entries separate, including paths
+with spaces. `{audio}` is the absolute path to a mono 16-bit, 16 kHz WAV;
+`{output_dir}` is its per-job temporary directory. Use `{output_dir}` for
+generated files. whisper.cpp appends `.txt` to the `-of` basename, and the
+app reads that UTF-8 text file while discarding console output. For a CLI
+whose stdout contains only UTF-8 transcript text, set
+`transcript_source = "stdout"` and omit `transcript_file`.
+
+### Microphone
+
+To list audio devices, run `.\.venv\Scripts\python.exe -m sounddevice`
+(Windows) or `.venv/bin/python -m sounddevice` (macOS/Linux). Set
+`[audio].device` to an input device index or name, or omit it for the
+system default. Choose a device that accepts 16 kHz mono input.
+`max_duration_seconds` is configurable; hitting the limit stops and
+processes the captured audio.
+
+## Cleanup with LM Studio
+
+1. Import or download your cleanup model in LM Studio and load it. Start
+   the local server in the **Developer** tab on port `1234`, bound to
+   loopback. The app defaults to `http://127.0.0.1:1234/v1/chat/completions`.
+2. Set `[cleanup].enabled = true` and use the model ID reported by
+   `curl http://127.0.0.1:1234/v1/models` (`curl.exe` in PowerShell). If
+   LM Studio requires a token, set `auth_mode = "bearer"` and
+   `auth_env = "LM_STUDIO_API_TOKEN"` and provide that variable in the
+   environment that launches the app.
+3. Choose the preset:
+   - [`config.example.toml`](config.example.toml) uses [S1-mini by
+     Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF),
+     an **English-only** model. It uses the model card's exact system prompt
+     and control line, with temperature `0`.
+   - [`config.qwen.example.toml`](config.qwen.example.toml) uses
+     **Qwen2.5-3B-Instruct** for multilingual cleanup, with a prompt that
+     preserves the source language. It pairs with multilingual Whisper
+     weights and `-l auto`.
+
+**Verify the S1-mini template.** Disable thinking/reasoning in the server's
+model or prompt-template settings and verify the **API request's** rendered
+template. In LM Studio, run `lms log stream --source model --filter input`
+in a separate terminal while running the sample below. Use only the sample
+text because server-side logs can display prompts. The model input should
+end its assistant prefix with
+`<|im_start|>assistant\n<think>\n\n</think>\n\n` (shown with escaped newlines).
+The response should contain only the cleaned text. If the prefix is wrong,
+adjust the model's server-side template or use a runtime with explicit
+template control. For example, with a local GGUF, llama.cpp's `llama-server`
+accepts `-m s1-mini-q4_k_m.gguf --jinja --chat-template-kwargs '{"enable_thinking":false}' --temp 0`
+(then change `endpoint` to its listening port). The app doesn't send a
+server-specific thinking flag.
+
+### Endpoint and authentication
+
+The `openai` adapter sends the system prompt as a system message and the
+transcript as a user message. A nonempty `user_prefix` is put on a separate
+line before the transcript. Use either `system_prompt` or
+`system_prompt_file`; relative prompt file paths start at the config
+directory and the file must be UTF-8. `endpoint` is the full HTTP(S) URL,
+including any query string. The client connects directly, with redirects
+disabled. Non-loopback URLs require `allow_remote = true`. Only text goes
+to the cleanup server. The app does not log transcripts, credentials, or
+provider response bodies. Aborting cleanup cancels the local HTTP request;
+the server may continue inference.
+
+For Azure OpenAI's **deployment-scoped** Chat Completions API, replace your
+`[cleanup]` table with the following example. Use the resource name in the
+host, the deployment name in the path (and in `model`), and a supported API
+version in the `api-version` query parameter. Set `AZURE_OPENAI_API_KEY` in
+your shell or process environment before launch. No Azure SDK is required.
+
+```toml
+[cleanup]
+enabled = true
+provider = "openai"
+model = "my-deployment"
+endpoint = "https://my-resource.openai.azure.com/openai/deployments/my-deployment/chat/completions?api-version=2024-10-21"
+auth_mode = "api-key"
+auth_env = "AZURE_OPENAI_API_KEY"
+allow_remote = true
+timeout_seconds = 60
+temperature = 0
+system_prompt = "Clean up the dictated text. Preserve its language and meaning. Return only the edited text."
+```
+
+Use `none` for a server without authentication, `bearer` for an
+`Authorization: Bearer` header, or `api-key` for an `api-key` header.
+Keep credential values in environment variables.
+
+## Shortcuts and desktop behavior
+
+- Sayso runs one desktop instance per Windows sign-in session, or per user on
+  macOS and Linux. A second launch exits quietly, even with a different config.
+  The `cleanup` command can run independently.
+- The app starts in the background when global shortcuts are available.
+  A purple border around the primary screen shows when recording is active.
+  It disappears when you stop, abort, or hit the recording time limit.
+- By default, **Alt+Y** starts or stops recording and **Ctrl+Y** aborts.
+  Set `[hotkeys].start`, `[hotkeys].stop`, and `[hotkeys].abort` in `config.toml`,
+  then restart Sayso. Use the same chord for `start` and `stop` if you want one
+  toggle. An existing `toggle` setting still supplies either chord you leave out.
+  Hold the modifier(s) before pressing the letter; holding the letter doesn't
+  retrigger the shortcut. Recording shortcuts are ignored
+  in review. If global shortcuts are disabled or unavailable, a control
+  window provides **Record**, **Stop**, and **Abort**. The chords use
+  `Ctrl`, `Alt`, `Shift`, or `Cmd` (Windows/Super
+  on other platforms) and one letter `A`–`Z`. Use left Alt on keyboards
+  with an AltGr key. Other applications continue to receive these keys.
+- When a recording stops, the progress dialog shows **Transcribing audio to text…**,
+  then **Cleaning up the text…** if cleanup runs. The same window becomes the
+  editable review once the text is ready. On Windows it stays centered on the
+  monitor that held the active window when recording stopped. **Abort**, **Esc**,
+  or closing the progress dialog cancels the job.
+- The review takes keyboard focus when it opens. Press **Ctrl+A** then
+  **Ctrl+C** (**Cmd+A**, **Cmd+C** on macOS) to copy all the text, or use
+  **Copy to clipboard**. You can also edit or copy just a selection.
+  **Close**, **Esc**, or the window manager close button dismisses the review.
+  On Windows, closing the focused review restores focus to the previous app.
+  Selecting text doesn't claim the X11 primary selection.
+- If cleanup is enabled but fails, the original Whisper transcript opens
+  in a light orange review titled **Sayso — Review dictation (not cleaned up)**.
+- **Windows:** allow microphone access for desktop apps under **Settings →
+  Privacy & security → Microphone**. Check hotkeys from another app in the
+  same interactive desktop session.
+- **macOS:** grant the launching terminal or Python process **Microphone**
+  and **Input Monitoring** permissions under **System Settings → Privacy
+  & Security**. Depending on macOS and how Python is launched, the listener
+  can also require **Accessibility**. Restart the launcher after granting
+  access.
+- **Linux:** check input device access and routing in your desktop's sound
+  settings. Global shortcuts use X11. On Wayland the app uses the control
+  buttons; monitoring only XWayland apps would not provide session-wide
+  hotkeys. Your desktop needs a display usable by Tk.
+- The app owns the clipboard after Copy so closing the review
+  doesn't release it. On X11, copied text may disappear on **app exit**
+  unless a clipboard manager saves it. Clipboard persistence after exit
+  depends on the desktop; verify it if your workflow relies on it.
+
+## Smoke test and automated tests
+
+With LM Studio running and configured for S1-mini, run either command
+below. The result should read `I need to send the report by Thursday.`
+This command reads UTF-8 on stdin and writes UTF-8 on stdout without
+adding a newline or initializing the desktop. With cleanup disabled it
+passes the input through unchanged.
+
+```powershell
+'so um i need to like send the the report by uh friday no wait make that thursday' | .\.venv\Scripts\python.exe -m voice_input --config config.toml cleanup
+```
+
+```sh
+printf '%s' 'so um i need to like send the the report by uh friday no wait make that thursday' | .venv/bin/python -m voice_input --config config.toml cleanup
+```
+
+For a desktop smoke test, copy a marker in another app. Launch Sayso
+and verify that it starts without a window. Record with Alt+Y while another
+app has focus. Check that the purple border appears during recording and
+disappears as soon as you stop. Check that the text appears for review and
+the old clipboard survives closing the first result. Edit a second result,
+copy a selection with Ctrl+C (Cmd+C on macOS), then click **Copy to clipboard**
+and close the review. Paste manually into the other app and verify the full
+edited text. Try Ctrl+Y during recording and processing, and try a short
+recording limit to check automatic stop. These checks need a real desktop,
+microphone, and your Whisper setup.
+
+Run the headless suite (no microphone, display, model, or service needed):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+```sh
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```

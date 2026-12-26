@@ -1,0 +1,136 @@
+from io import BytesIO
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from voice_input import __main__ as cli
+from voice_input.config import ConfigError, cleanup_endpoint, load_config, save_auto_update
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ASR = '[asr]\nargv = ["whisper", "{audio}"]\n'
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/cleanup",
+    "http://127.0.0.1.evil.example/cleanup",
+    "http://127.1/cleanup",
+    "http://localhost@evil.example/cleanup",
+    "http://evil.example@localhost/cleanup",
+])
+def test_config_rejects_remote_or_url_credentials(url):
+    with pytest.raises(ConfigError):
+        cleanup_endpoint(url, False)
+
+
+def test_opt_in_and_ipv6_loopback():
+    assert cleanup_endpoint("http://[::1]:1234/v1/chat/completions", False).host == "::1"
+    url = "https://test.openai.azure.com/openai/deployments/test/chat/completions?api-version=2024-10-21"
+    assert cleanup_endpoint(url, True).query == b"api-version=2024-10-21"
+
+
+def test_prompt_is_resolved_relative_to_config(tmp_path):
+    prompt = "First line.\nDeuxième ligne.\n"
+    (tmp_path / "instructions.txt").write_bytes(prompt.encode("utf-8"))
+    config = tmp_path / "custom.toml"
+    config.write_text(ASR + '\n[cleanup]\nmodel = "test"\nsystem_prompt_file = "instructions.txt"\n',
+                      encoding="utf-8")
+    assert load_config(config).cleanup.system_prompt == prompt
+
+
+@pytest.mark.parametrize("model", ["", 'model = "small"\n'])
+def test_model_selection_and_cache_path(tmp_path, model):
+    config = tmp_path / "custom.toml"
+    config.write_text(f'[asr]\n{model}cache_dir = "models"\n[cleanup]\nenabled = false\n',
+                      encoding="utf-8")
+    asr = load_config(config).asr
+    assert asr.model == ("small" if model else "large-v3-turbo")
+    assert asr.cache_dir == tmp_path / "models"
+    assert asr.idle_timeout_seconds == 600
+
+
+@pytest.mark.parametrize("timeout", [0, 12.5])
+def test_model_idle_timeout_can_be_changed_or_disabled(tmp_path, timeout):
+    config = tmp_path / "custom.toml"
+    config.write_text(f"[asr]\nidle_timeout_seconds = {timeout}\n[cleanup]\nenabled = false\n",
+                      encoding="utf-8")
+    assert load_config(config).asr.idle_timeout_seconds == timeout
+
+
+@pytest.mark.parametrize(("extra", "error"), [
+    ('[audio]\nmax_duration_seconds = inf\n', "max_duration_seconds"),
+    ('[audio]\nmax_duration_seconds = true\n', "max_duration_seconds"),
+    ('[asr]\nidle_timeout_seconds = -1\n', "idle_timeout_seconds"),
+    ('[hotkeys]\ntoggle = "Ctrl+Y"\n', "must differ"),
+    ('[hotkeys]\nstop = "Ctrl+Y"\n', "must differ"),
+    ('[hotkeys]\ntoggle = "Banana+Y"\n', "shortcut"),
+    ('[asr]\nargv = ["whisper", "{audio}"]\ntranscript_source = "file"\n'
+     'transcript_file = "../out.txt"\n', "transcript_file"),
+    ('[cleanup]\nmodel = "test"\nsystem_prompt = "Use this."\n'
+     'system_prompt_file = "this.txt"\n', "either"),
+    ('[cleanup]\nenabled = false\n[updates]\nautomatic = "true"\n', "automatic"),
+])
+def test_invalid_config_is_reported(tmp_path, extra, error):
+    config = tmp_path / "invalid.toml"
+    config.write_text(("" if extra.startswith("[asr]") else ASR) + extra, encoding="utf-8")
+    with pytest.raises(ConfigError, match=error):
+        load_config(config)
+
+
+def test_legacy_toggle_is_the_fallback_for_start_and_stop(tmp_path):
+    path = tmp_path / "config.toml"
+    source = '[cleanup]\nenabled = false\n[hotkeys]\ntoggle = "Alt+K"\n'
+    path.write_text(source, encoding="utf-8")
+    hotkeys = load_config(path).hotkeys
+    assert hotkeys.start == hotkeys.stop and hotkeys.start.letter == "k"
+    path.write_text(source + 'stop = "Alt+S"\n', encoding="utf-8")
+    hotkeys = load_config(path).hotkeys
+    assert (hotkeys.start.letter, hotkeys.stop.letter) == ("k", "s")
+
+
+@pytest.mark.parametrize("settings", ["", '[updates]\nautomatic = false # keep this comment\n'])
+def test_save_auto_update_preserves_other_settings(tmp_path, settings):
+    path = tmp_path / "config.toml"
+    original = '[cleanup]\nenabled = false\nsystem_prompt = """\n[updates]\nLeave this text alone.\n"""\n'
+    path.write_bytes((original + settings).replace("\n", "\r\n").encode())
+    assert not load_config(path).auto_update
+    save_auto_update(path, True)
+    assert load_config(path).auto_update
+    assert path.read_text(encoding="utf-8").startswith(original)
+    if settings:
+        assert "automatic = true # keep this comment" in path.read_text(encoding="utf-8")
+    save_auto_update(path, False)
+    assert not load_config(path).auto_update
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_cleanup_cli_has_no_desktop_imports(tmp_path, monkeypatch, enabled):
+    for module in ("tkinter", "pynput", "sounddevice", "voice_input.desktop"):
+        monkeypatch.setitem(sys.modules, module, None)
+    raw = "Un texte en français.\n\n"
+    cleaned = "Texte en français.\n"
+    output = BytesIO()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(raw.encode("utf-8"))))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=output))
+    config = tmp_path / "cli.toml"
+    config.write_text(
+        ASR + f'\n[cleanup]\nenabled = {str(enabled).lower()}\nmodel = "test"\n'
+        'system_prompt = "Clean up the user text."\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["voice_input", "cleanup", "--config", str(config)])
+
+    class Cleaner:
+        def __init__(self, settings):
+            assert enabled
+            assert settings.model == "test"
+
+        async def clean(self, transcript):
+            assert transcript == raw
+            return cleaned
+
+    monkeypatch.setattr(cli, "OpenAICleanup", Cleaner)
+    assert cli.main() == 0
+    assert output.getvalue().decode("utf-8") == (cleaned if enabled else raw)

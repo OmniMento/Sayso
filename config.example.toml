@@ -1,0 +1,35 @@
+# S1-mini by Superwhisper (English only). Copy to config.toml and edit the
+# model ID reported by LM Studio.
+
+[hotkeys]
+enabled = true
+start = "Alt+Y"
+stop = "Alt+Y" # Same as start to use one shortcut for both.
+abort = "Ctrl+Y"
+
+[audio]
+# Omit device for the system default; use a PortAudio index or device name.
+# device = 1
+max_duration_seconds = 120
+
+[asr]
+provider = "faster_whisper"
+# model = "large-v3-turbo" # Default; uncomment to select a different Whisper model.
+device = "cpu" # Use "cuda" with the required NVIDIA runtime libraries.
+language = "en"
+idle_timeout_seconds = 600 # Unload Whisper after this much idle time; 0 keeps it loaded.
+
+[cleanup]
+enabled = true # false = review the raw Whisper text with no network request.
+provider = "openai"
+model = "s1-mini"
+endpoint = "http://127.0.0.1:1234/v1/chat/completions"
+auth_mode = "none" # "bearer" sends Authorization; "api-key" sends api-key.
+# auth_env = "CLEANUP_API_KEY" # Environment variable name, never its value.
+allow_remote = false
+timeout_seconds = 30
+temperature = 0
+# Instead of system_prompt, you can set system_prompt_file to a UTF-8 file path.
+# S1-mini requires this exact prompt and a non-thinking server chat template.
+system_prompt = "You are a text normalizer for speech-to-text transcripts. The input begins with a control line specifying the styling, structure, and context settings; clean the transcript to match those settings and output only the cleaned text."
+user_prefix = "[Styling: semi-formal] [Structure: prose] [Context: general]"

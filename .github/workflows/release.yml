@@ -1,0 +1,78 @@
+name: Windows release
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+      timezone: Europe/Berlin
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 0.1.0 (without v)'
+        required: true
+        type: string
+      notes:
+        description: Release notes (public Markdown)
+        required: true
+        type: string
+      publish:
+        description: Confirm publishing to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_BUMP: >-
+    ${{ contains(github.event.pull_request.labels.*.name, 'release:minor') &&
+        contains(github.event.pull_request.labels.*.name, 'release:major') && 'conflict' ||
+        contains(github.event.pull_request.labels.*.name, 'release:major') && 'major' ||
+        contains(github.event.pull_request.labels.*.name, 'release:minor') && 'minor' ||
+        'patch' }}
+
+jobs:
+  release:
+    name: Publish Windows release
+    permissions:
+      contents: write
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true &&
+        github.event.pull_request.merge_commit_sha != '' &&
+        (contains(github.event.pull_request.labels.*.name, 'release:minor') ||
+         contains(github.event.pull_request.labels.*.name, 'release:major'))) ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish))
+    concurrency:
+      group: sayso-windows-release
+      queue: max
+    environment: public-release
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # Build the merge commit for labeled PRs, or main's snapshot for other runs.
+          # Never check out the PR head here.
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
+      - name: Choose release version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: .\windows\publish-release.ps1
+      - uses: ./.github/actions/windows-installer
+        if: steps.release.outputs.version != ''
+        with:
+          version: ${{ steps.release.outputs.version }}
+      - name: Publish unsigned installer
+        if: steps.release.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_NOTES: ${{ inputs.notes || 'Unsigned Sayso installer for Windows x64. Download Sayso-Setup.exe to install or update.' }}
+        run: .\windows\publish-release.ps1 -Publish

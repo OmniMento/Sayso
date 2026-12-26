@@ -1,0 +1,68 @@
+name: Windows preview
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Test version, e.g. 0.1.0 (without v)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sayso-windows-preview-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Code Test
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Run the full test suite
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt -r requirements-build.txt
+          .\.venv\Scripts\python.exe -m pytest -q
+      - name: Check release labels
+        if: contains(github.event.pull_request.labels.*.name, 'release:minor') && contains(github.event.pull_request.labels.*.name, 'release:major')
+        run: throw 'Choose either release:minor or release:major.'
+
+  preview:
+    name: Test Build
+    needs: tests
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-installer
+        with:
+          version: ${{ inputs.version || format('0.0.{0}', github.run_number) }}
+          run-tests: 'false'
+      - name: Verify the default install location
+        timeout-minutes: 3
+        run: |
+          $setup = Start-Process -FilePath .\Releases\Sayso-Setup.exe -ArgumentList '--silent' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Sayso setup failed with exit code $($setup.ExitCode)." }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\Sayso\current\Sayso.exe'
+          if (!(Test-Path -LiteralPath $app -PathType Leaf)) { throw "Sayso was not installed to $app." }
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sayso-windows-test-${{ github.run_number }}-${{ github.run_attempt }}
+          path: Releases/Sayso-Setup.exe
+          if-no-files-found: error
