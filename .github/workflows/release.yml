@@ -25,17 +25,52 @@ permissions:
   contents: read
 
 jobs:
+  release-label:
+    name: Check for a release label
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+    outputs:
+      bump: ${{ steps.label.outputs.bump }}
+    steps:
+      - name: Check the merged pull request
+        id: label
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pullRequest = $null
+          for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            if ($attempt -gt 0) { Start-Sleep -Seconds 2 }
+            $pulls = gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/pulls" --paginate --jq '.[]'
+            $pullRequest = $pulls | ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object {
+              $_.merged_at -and $_.base.ref -ceq 'main' -and $_.merge_commit_sha -ceq $env:GITHUB_SHA
+            } | Select-Object -First 1
+            if ($pullRequest) { break }
+          }
+          $minor = 'release:minor' -in $pullRequest.labels.name
+          $major = 'release:major' -in $pullRequest.labels.name
+          if ($minor -and $major) { throw 'Choose either release:minor or release:major.' }
+          if ($minor -or $major) {
+            $bump = if ($major) { 'major' } else { 'minor' }
+            "bump=$bump" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host 'No minor or major release label for this merge. Waiting for the nightly release.'
+          }
   release:
     name: Publish Windows release
+    needs: release-label
     permissions:
       contents: write
       actions: read
-      pull-requests: read
     if: >-
-      github.ref == 'refs/heads/main' &&
+      !cancelled() && github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' ||
-       (github.event_name == 'push' && !github.event.deleted) ||
-        (github.event_name == 'workflow_dispatch' && inputs.publish))
+       (github.event_name == 'push' && needs.release-label.result == 'success' && needs.release-label.outputs.bump != '') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish))
     concurrency:
       group: sayso-windows-release
       queue: max
@@ -51,6 +86,7 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_BUMP: ${{ needs.release-label.outputs.bump || 'patch' }}
           REQUESTED_VERSION: ${{ inputs.version }}
         run: .\windows\publish-release.ps1
       - uses: ./.github/actions/windows-installer
