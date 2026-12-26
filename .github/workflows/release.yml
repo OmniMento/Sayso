@@ -38,6 +38,7 @@ jobs:
     name: Publish Windows release
     permissions:
       contents: write
+      actions: read
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' ||
@@ -51,7 +52,7 @@ jobs:
       queue: max
     environment: public-release
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -69,10 +70,17 @@ jobs:
         if: steps.release.outputs.version != ''
         with:
           version: ${{ steps.release.outputs.version }}
-      - name: Publish unsigned installer
+          sign-release: ${{ vars.SIGNPATH_ENABLED == 'true' && 'true' || 'false' }}
+          signpath-organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          signpath-api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      - name: Publish Windows installer
         if: steps.release.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ steps.release.outputs.version }}
-          RELEASE_NOTES: ${{ inputs.notes || 'Unsigned Sayso installer for Windows x64. Download Sayso-Setup.exe to install or update.' }}
+          RELEASE_NOTES: >-
+            ${{ inputs.notes ||
+            (vars.SIGNPATH_ENABLED == 'true' &&
+            'Sayso installer for Windows x64. Download Sayso-Setup.exe to install or update.' ||
+            'Unsigned Sayso installer for Windows x64. SignPath Foundation signing is planned for future releases.') }}
         run: .\windows\publish-release.ps1 -Publish

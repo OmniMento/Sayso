@@ -1,5 +1,5 @@
 name: Windows installer
-description: Build an unsigned Windows installer
+description: Build a Windows installer and optionally sign it with SignPath
 inputs:
   version:
     description: Three-part Windows package version
@@ -7,6 +7,15 @@ inputs:
   run-tests:
     description: Run the test suite before packaging
     default: 'true'
+  sign-release:
+    description: Sign the app and installer with SignPath Foundation
+    default: 'false'
+  signpath-organization-id:
+    description: SignPath organization ID
+    default: ''
+  signpath-api-token:
+    description: SignPath submitter API token
+    default: ''
 runs:
   using: composite
   steps:
@@ -30,13 +39,25 @@ runs:
       if: inputs.run-tests == 'true'
       shell: pwsh
       run: .\.venv\Scripts\python.exe -m pytest -q
+    - name: Build Sayso
+      shell: pwsh
+      env:
+        SAYSO_VERSION: ${{ inputs.version }}
+      run: .\build-windows.ps1 -Version $env:SAYSO_VERSION
+    - uses: ./.github/actions/sign-windows-file
+      if: inputs.sign-release == 'true'
+      with:
+        file: dist/Sayso/Sayso.exe
+        configuration: sayso-app
+        version: ${{ inputs.version }}
+        organization-id: ${{ inputs.signpath-organization-id }}
+        api-token: ${{ inputs.signpath-api-token }}
     - name: Package Sayso
       shell: pwsh
       env:
         SAYSO_VERSION: ${{ inputs.version }}
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
-        .\build-windows.ps1 -Version $env:SAYSO_VERSION
         dotnet tool install --global vpk --version 1.2.161
         vpk pack --packId OmniMento.Sayso --packTitle Sayso --packAuthors OmniMento `
           --packVersion $env:SAYSO_VERSION --packDir dist/Sayso --mainExe Sayso.exe `
@@ -48,7 +69,38 @@ runs:
         $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
         $icon = (Resolve-Path 'assets\sayso.ico').Path
         $source = (Resolve-Path 'windows\SaysoSetup.cs').Path
+        $versionSource = Join-Path $env:RUNNER_TEMP 'SaysoSetupVersion.cs'
+        @"
+        [assembly: System.Reflection.AssemblyFileVersion("$env:SAYSO_VERSION.0")]
+        [assembly: System.Reflection.AssemblyInformationalVersion("$env:SAYSO_VERSION.0")]
+        "@ | Set-Content -LiteralPath $versionSource -Encoding ascii
         & $compiler /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll `
           "/win32icon:$icon" "/resource:$($setup[0].FullName),VelopackSetup" `
-          "/out:$(Join-Path $setup[0].DirectoryName 'Sayso-Setup.exe')" $source
+          "/out:$(Join-Path $setup[0].DirectoryName 'Sayso-Setup.exe')" $source $versionSource
         Remove-Item -LiteralPath $setup[0].FullName
+    - uses: ./.github/actions/sign-windows-file
+      if: inputs.sign-release == 'true'
+      with:
+        file: Releases/Sayso-Setup.exe
+        configuration: sayso-setup
+        version: ${{ inputs.version }}
+        organization-id: ${{ inputs.signpath-organization-id }}
+        api-token: ${{ inputs.signpath-api-token }}
+    - name: Verify the signed app is in the update package
+      if: inputs.sign-release == 'true'
+      shell: pwsh
+      env:
+        SAYSO_VERSION: ${{ inputs.version }}
+      run: |
+        $package = "Releases/OmniMento.Sayso-$env:SAYSO_VERSION-full.nupkg"
+        $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $package).Path)
+        try {
+          $entry = $archive.GetEntry('lib/app/Sayso.exe')
+          if ($null -eq $entry) { throw 'The update package is missing Sayso.exe.' }
+          $stream = $entry.Open()
+          try {
+            if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath 'dist/Sayso/Sayso.exe').Hash) {
+              throw 'The update package does not contain the signed Sayso.exe.'
+            }
+          } finally { $stream.Dispose() }
+        } finally { $archive.Dispose() }

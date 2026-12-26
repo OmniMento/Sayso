@@ -107,7 +107,8 @@ foreach ($asset in @($installer, $feed, $package)) {
 $tag = "v$selected"
 if (!$ownRelease) {
     $notesFile = Join-Path $env:RUNNER_TEMP 'sayso-release-notes.md'
-    "$($env:RELEASE_NOTES)`n`n<!-- sayso-release-source: $sourceCommit -->`n<!-- sayso-release-run: $runNumber -->" |
+    $signingPolicy = "[Code signing policy](https://github.com/$repo/blob/$sourceCommit/README.md#code-signing-policy)"
+    "$($env:RELEASE_NOTES)`n`n$signingPolicy`n`n<!-- sayso-release-source: $sourceCommit -->`n<!-- sayso-release-run: $runNumber -->" |
         Set-Content -LiteralPath $notesFile -Encoding utf8
     gh release create $tag --repo $repo --target $sourceCommit --draft --title "Sayso $selected" --notes-file $notesFile
 }
