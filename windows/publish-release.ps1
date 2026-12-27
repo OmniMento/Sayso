@@ -18,8 +18,7 @@ if ($env:GITHUB_REF -cne 'refs/heads/main' -or $runNumber -notmatch '^[1-9][0-9]
 if (($requested -or $Publish) -and $requested -cnotmatch "^$versionPattern\z") {
     throw 'Use a stable version such as 0.1.0.'
 }
-if ($bump -eq 'conflict') { throw 'Choose either release:minor or release:major.' }
-if ($bump -and $bump -notin @('patch', 'minor', 'major')) { throw 'Invalid release bump.' }
+if ($bump -and $bump -cnotin @('patch', 'minor', 'major')) { throw 'Invalid release bump.' }
 
 $sourceCommit = git rev-parse HEAD
 $releaseJson = gh api "repos/$repo/releases?per_page=100" --paginate --slurp
