@@ -8,3 +8,4 @@ pywin32>=307,<400; sys_platform == "win32"
 sounddevice>=0.5.6,<1
 tomlkit>=0.13,<1
 tqdm>=4.70.2,<5
+truststore>=0.10,<1 # Use Windows certificate validation for TinyASR asset downloads.

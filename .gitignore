@@ -6,3 +6,4 @@ config.toml
 /build/
 /dist/
 /Releases/
+/tools/sayso-tinyasr/target/

@@ -3,8 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from voice_input.adapters import FasterWhisper, ModelStatus
-from voice_input.config import FasterWhisperConfig
+from voice_input.adapters import FasterWhisperAdapter, ModelStatus
+from voice_input.config import FasterWhisperConfig, WhisperCliConfig
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows notification area")
@@ -33,17 +33,17 @@ def test_native_tray_menu_shows_current_model_status(monkeypatch, status, descri
     monkeypatch.setattr(tray.gui, "GetCursorPos", lambda: (0, 0))
     monkeypatch.setattr(tray.gui, "TrackPopupMenu", track)
     monkeypatch.setattr(tray.gui, "PostMessage", lambda *_: None)
-    whisper = FasterWhisper(FasterWhisperConfig("large-v3-turbo", "cpu", None))
+    whisper = FasterWhisperAdapter(FasterWhisperConfig("large-v3-turbo", "cpu", None))
     whisper.model_status = status
 
-    assert tray.WindowsTray._show_menu(SimpleNamespace(whisper=whisper), 0) == 0
+    assert tray.WindowsTray._show_menu(SimpleNamespace(model=whisper), 0) == 0
     assert (tray.MENU_HISTORY, "History") in entries
-    assert (tray.MENU_MODEL, f"Whisper: large-v3-turbo ({description})") in entries
+    assert (tray.MENU_MODEL, f"Faster Whisper: large-v3-turbo ({description})") in entries
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows notification area")
 @pytest.mark.parametrize("icon_registered", [True, False])
-def test_main_window_close_and_tray_quit(monkeypatch, icon_registered):
+def test_main_window_close_and_tray_quit(monkeypatch, tmp_path, icon_registered):
     from voice_input import desktop, windows_tray
 
     class Root:
@@ -102,7 +102,8 @@ def test_main_window_close_and_tray_quit(monkeypatch, icon_registered):
             return 1
 
     class Tray(windows_tray.WindowsTray):
-        def __init__(self, root, _icon, _whisper, open_history):
+        def __init__(self, root, _icon, model, open_history):
+            assert model is None
             root.tray = self
             self.root = root
             self.command = 0
@@ -125,7 +126,8 @@ def test_main_window_close_and_tray_quit(monkeypatch, icon_registered):
     monkeypatch.setattr(desktop, "WindowsTray", Tray)
     monkeypatch.setattr(windows_tray, "activate_window", lambda _: None)
     desktop.run_desktop(SimpleNamespace(
-        audio=None, asr=None, cleanup=SimpleNamespace(enabled=False),
+        audio=None, asr=WhisperCliConfig(("whisper", "{audio}"), tmp_path, 180, None),
+        cleanup=SimpleNamespace(enabled=False),
         hotkeys=SimpleNamespace(enabled=False),
     ))
     assert root.destroyed

@@ -197,7 +197,7 @@ def desktop_app(monkeypatch, tmp_path):
 
     pipeline = Pipeline(record, lambda *_: "First line.\r\n\r\nSecond line.\r\n", None, events)
     history = TranscriptHistory(tmp_path / "history.sqlite3")
-    view = desktop.DesktopView(root, pipeline, history, model_name="custom/whisper")
+    view = desktop.DesktopView(root, pipeline, history, setup_display=("Test ASR", "custom/model"))
     try:
         yield view, events
     finally:
@@ -234,13 +234,13 @@ def test_model_setup_shows_current_stage_and_closes(desktop_app, failed):
             raise WorkError("Download failed.")
         report_setup(ModelSetupProgress(ModelSetupStage.LOADING))
 
-    view.controller.prepare(load)
+    view.controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=load))
     assert view.setup is None
     view.controller.handle(events.get(timeout=3))
     setup = view.setup
     task = setup.task
-    assert task.card.items[task.detail]["text"] == "custom/whisper"
-    assert task.card.items[task.message]["text"] == "Downloading Whisper model…"
+    assert task.card.items[task.detail]["text"] == "custom/model"
+    assert task.card.items[task.message]["text"] == "Downloading Test ASR model…"
     assert task.progress.task is not None
     setup.window.protocols["WM_DELETE_WINDOW"]()
     assert not setup.window.destroyed
@@ -250,7 +250,7 @@ def test_model_setup_shows_current_stage_and_closes(desktop_app, failed):
     assert task.card.items[task.amount]["text"] == "0.65 GB / 1.62 GB"
     if not failed:
         view.controller.handle(events.get(timeout=3))
-        assert task.card.items[task.message]["text"] == "Loading Whisper model…"
+        assert task.card.items[task.message]["text"] == "Loading Test ASR model…"
         assert task.progress.task is not None
     view.controller.handle(events.get(timeout=3))
     assert view.setup is None and setup.window.destroyed

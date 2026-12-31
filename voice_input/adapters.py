@@ -14,12 +14,13 @@ import subprocess
 from tempfile import TemporaryFile
 from threading import Event
 from time import monotonic
-from typing import Callable, Protocol
+from typing import Callable, Protocol, runtime_checkable
 import wave
 
 import httpx
 
-from .config import Asr, Audio, Cleanup, FasterWhisperConfig
+from .config import AsrConfig, Audio, Cleanup, FasterWhisperConfig, TinyAsrConfig, WhisperCliConfig
+from .tinyasr_assets import AssetError, TinyAsrAssets
 
 
 POLL_SECONDS = 0.05
@@ -83,57 +84,75 @@ def record_wav(settings: Audio, path: Path, stop: Event, cancel: Event) -> bool:
     return captured > 0
 
 
-def transcribe(settings: Asr, audio: Path, cancel: Event) -> str:
-    substitutions = {"{audio}": str(audio), "{output_dir}": str(audio.parent)}
-    program, *args = (
-        re.sub(r"\{audio\}|\{output_dir\}", lambda match: substitutions[match[0]], arg)
-        for arg in settings.argv
-    )
-    if "/" in program or "\\" in program or Path(program).is_absolute():
-        program = str(settings.cwd / program)
-    executable = shutil.which(program)
-    if not executable or (os.name == "nt" and Path(executable).suffix.lower() in {".bat", ".cmd"}):
-        raise WorkError("Cannot find a Whisper executable. Check [asr].argv and PATH.")
-    file_mode = settings.transcript_file is not None
-    output = nullcontext() if file_mode else TemporaryFile(dir=audio.parent)
-    with output as stdout:
-        try:
+class AsrAdapter(Protocol):
+    def transcribe(self, audio: Path, cancel: Event) -> str: ...
+
+
+def transcribe_subprocess(
+    argv: list[str], audio: Path, cancel: Event, *, cwd: Path, timeout: float,
+    engine: str, advice: str, transcript_file: Path | None = None,
+) -> str:
+    try:
+        output = TemporaryFile(dir=audio.parent) if transcript_file is None else nullcontext(subprocess.DEVNULL)
+        with output as stdout:
             check_cancelled(cancel)
             with subprocess.Popen(
-                [str(Path(executable).absolute()), *args], cwd=settings.cwd,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if file_mode else stdout,
+                argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout,
                 stderr=subprocess.DEVNULL, shell=False,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             ) as process:
                 try:
-                    deadline = monotonic() + settings.timeout_seconds
+                    deadline = monotonic() + timeout
                     while process.poll() is None:
                         check_cancelled(cancel)
                         time_left = deadline - monotonic()
                         if time_left <= 0:
-                            raise WorkError("Whisper timed out. Check [asr].timeout_seconds.")
+                            raise WorkError(f"{engine} timed out. Check [asr].timeout_seconds.")
                         cancel.wait(min(POLL_SECONDS, time_left))
                 finally:
                     if process.poll() is None:
                         process.kill()
                     process.wait()
+                check_cancelled(cancel)
                 if process.returncode != 0:
-                    raise WorkError(f"Whisper exited with code {process.returncode}. "
-                                    "Check [asr].argv and the installed model.")
-        except OSError:
-            raise WorkError("Could not run Whisper. Check [asr].argv and executable permissions.") from None
+                    raise WorkError(f"{engine} exited with code {process.returncode}. {advice}")
 
-        check_cancelled(cancel)
-        try:
-            if settings.transcript_file is not None:
-                path = (audio.parent / settings.transcript_file).resolve()
-                if not path.is_relative_to(audio.parent.resolve()) or not path.is_file():
-                    raise WorkError("Whisper did not produce the configured [asr].transcript_file.")
-                return path.read_bytes().decode("utf-8")
-            stdout.seek(0)
-            return stdout.read().decode("utf-8")
-        except (OSError, UnicodeError):
-            raise WorkError("Could not read Whisper's transcript as UTF-8.") from None
+            try:
+                if transcript_file is not None:
+                    path = (audio.parent / transcript_file).resolve()
+                    if not path.is_relative_to(audio.parent.resolve()) or not path.is_file():
+                        raise WorkError(f"{engine} did not produce the configured [asr].transcript_file.")
+                    return path.read_bytes().decode("utf-8")
+                stdout.seek(0)
+                return stdout.read().decode("utf-8")
+            except (OSError, UnicodeError):
+                raise WorkError(f"Could not read the {engine} transcript as UTF-8.") from None
+    except OSError:
+        raise WorkError(f"Could not run {engine}. {advice}") from None
+
+
+class WhisperCliAdapter:
+    def __init__(self, settings: WhisperCliConfig):
+        self.settings = settings
+
+    def transcribe(self, audio: Path, cancel: Event) -> str:
+        settings = self.settings
+        substitutions = {"{audio}": str(audio), "{output_dir}": str(audio.parent)}
+        program, *args = (
+            re.sub(r"\{audio\}|\{output_dir\}", lambda match: substitutions[match[0]], arg)
+            for arg in settings.argv
+        )
+        if "/" in program or "\\" in program or Path(program).is_absolute():
+            program = str(settings.cwd / program)
+        executable = shutil.which(program)
+        if not executable or (os.name == "nt" and Path(executable).suffix.lower() in {".bat", ".cmd"}):
+            raise WorkError("Cannot find a Whisper CLI executable. Check [asr].argv and PATH.")
+        return transcribe_subprocess(
+            [str(Path(executable).absolute()), *args], audio, cancel,
+            cwd=settings.cwd, timeout=settings.timeout_seconds, engine="Whisper CLI",
+            advice="Check [asr].argv, executable permissions and the installed model.",
+            transcript_file=settings.transcript_file,
+        )
 
 
 class ModelSetupStage(Enum):
@@ -152,6 +171,28 @@ class ModelSetupProgress:
     stage: ModelSetupStage
     downloaded_bytes: int = 0
     total_bytes: int | None = None
+    asset_name: str | None = None
+
+
+SetupReporter = Callable[[ModelSetupProgress], None]
+
+
+@runtime_checkable
+class PreparableAsr(AsrAdapter, Protocol):
+    @property
+    def display_name(self) -> str: ...
+    @property
+    def model_name(self) -> str: ...
+    def prepare(self, report_setup: SetupReporter | None = None) -> None: ...
+
+
+@runtime_checkable
+class IdleUnloadAsr(PreparableAsr, Protocol):
+    @property
+    def model_status(self) -> ModelStatus: ...
+    @property
+    def idle_unload_enabled(self) -> bool: ...
+    def unload_if_idle(self) -> None: ...
 
 
 WHISPER_REQUIRED_FILES = ("config.json", "model.bin", "tokenizer.json")
@@ -226,16 +267,20 @@ def download_whisper_snapshot(
         ))
 
 
-class FasterWhisper:
+class FasterWhisperAdapter:
     """Load, use, and release the model on the desktop's single job worker."""
+
+    display_name = "Faster Whisper"
 
     def __init__(self, settings: FasterWhisperConfig):
         self.settings = settings
+        self.model_name = settings.model
+        self.idle_unload_enabled = bool(settings.idle_timeout_seconds)
         self.model = None
         self.model_status = ModelStatus.NOT_LOADED
         self._last_used = 0.0
 
-    def load(self, report_setup: Callable[[ModelSetupProgress], None] | None = None) -> None:
+    def prepare(self, report_setup: SetupReporter | None = None) -> None:
         if self.model is not None:
             return
         try:
@@ -318,7 +363,7 @@ class FasterWhisper:
 
     def transcribe(self, audio: Path, cancel: Event) -> str:
         check_cancelled(cancel)
-        self.load()
+        self.prepare()
         check_cancelled(cancel)
         assert self.model is not None
         try:
@@ -341,6 +386,52 @@ class FasterWhisper:
             return (f"Cannot {operation} Whisper on the GPU. Check the CUDA libraries and free "
                     'VRAM, or set [asr].device = "cpu".')
         return f"Cannot {operation} Whisper. Check the model, language and available memory."
+
+
+class TinyAsrAdapter:
+    display_name = "TinyASR"
+
+    def __init__(self, settings: TinyAsrConfig):
+        self.settings = settings
+        self.model_name = settings.model
+        self.assets: TinyAsrAssets | None = None
+
+    def _resolve_assets(
+        self, report_setup: SetupReporter | None, cancel: Event,
+    ) -> tuple[Path, Path, Path]:
+        def report(name: str, received: int, total: int) -> None:
+            if report_setup is not None:
+                report_setup(ModelSetupProgress(ModelSetupStage.DOWNLOADING, received, total, name))
+
+        try:
+            check_cancelled(cancel)
+            if self.assets is None:
+                self.assets = TinyAsrAssets.for_model(self.model_name)
+            return self.assets.resolve(report, lambda: check_cancelled(cancel))
+        except AssetError as exc:
+            raise WorkError(str(exc)) from None
+
+    def prepare(self, report_setup: SetupReporter | None = None) -> None:
+        self._resolve_assets(report_setup, Event())
+
+    def transcribe(self, audio: Path, cancel: Event) -> str:
+        helper, model, vad = self._resolve_assets(None, cancel)
+        return transcribe_subprocess(
+            [str(helper), "--model", str(model), "--vad", str(vad),
+             "--language", self.settings.language, "--audio", str(audio.absolute())],
+            audio, cancel, cwd=audio.parent, timeout=self.settings.timeout_seconds,
+            engine=self.display_name, advice="Check the audio, model pack and helper compatibility.",
+        )
+
+
+def make_asr_adapter(settings: AsrConfig) -> AsrAdapter:
+    if isinstance(settings, FasterWhisperConfig):
+        return FasterWhisperAdapter(settings)
+    if isinstance(settings, WhisperCliConfig):
+        return WhisperCliAdapter(settings)
+    if isinstance(settings, TinyAsrConfig):
+        return TinyAsrAdapter(settings)
+    raise TypeError("Unsupported ASR configuration")
 
 
 class TextCleanup(Protocol):

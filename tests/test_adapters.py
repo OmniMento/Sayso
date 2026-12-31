@@ -13,8 +13,10 @@ import httpx
 import pytest
 
 from voice_input import adapters
-from voice_input.adapters import Cancelled, FasterWhisper, OpenAICleanup, WorkError, record_wav, transcribe
-from voice_input.config import Asr, Audio, FasterWhisperConfig, load_config
+from voice_input.adapters import (
+    Cancelled, FasterWhisperAdapter, OpenAICleanup, WhisperCliAdapter, WorkError, record_wav,
+)
+from voice_input.config import Audio, FasterWhisperConfig, WhisperCliConfig, load_config
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +53,10 @@ def test_audio_limit_caps_frames_and_closes_stream(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("file_mode", [False, True])
-def test_asr_argv_config_relative_paths_and_transcript(tmp_path, file_mode):
+def test_asr_argv_config_relative_paths_and_transcript(tmp_path, monkeypatch, file_mode):
+    for module in ("faster_whisper", "huggingface_hub"):
+        monkeypatch.setitem(sys.modules, module, None)
+    monkeypatch.setenv("SAYSO_TINYASR_MANIFEST", str(tmp_path / "missing.json"))
     job_dir = tmp_path / "job with spaces"
     job_dir.mkdir()
     audio = job_dir / "audio.wav"
@@ -70,9 +75,9 @@ def test_asr_argv_config_relative_paths_and_transcript(tmp_path, file_mode):
         encoding="utf-8",
     )
     mode = "file" if file_mode else "stdout"
-    settings = Asr((sys.executable, "./fake asr.py", "{audio}", mode, "{output_dir}"),
-                   tmp_path, 3, Path("out.txt") if file_mode else None)
-    assert transcribe(settings, audio, Event()) == "Ligne un\nLigne deux\n"
+    settings = WhisperCliConfig((sys.executable, "./fake asr.py", "{audio}", mode, "{output_dir}"),
+                                tmp_path, 3, Path("out.txt") if file_mode else None)
+    assert WhisperCliAdapter(settings).transcribe(audio, Event()) == "Ligne un\nLigne deux\n"
 
 
 @pytest.mark.parametrize("abort", [True, False])
@@ -102,9 +107,9 @@ def test_whisper_cancel_or_timeout_kills_and_reaps(tmp_path, monkeypatch, abort)
             calls.append("wait")
 
     monkeypatch.setattr(adapters.subprocess, "Popen", lambda *args, **kwargs: Process())
-    settings = Asr((sys.executable, "{audio}"), tmp_path, 0.01, None)
+    settings = WhisperCliConfig((sys.executable, "{audio}"), tmp_path, 0.01, None)
     with pytest.raises(Cancelled if abort else WorkError):
-        transcribe(settings, tmp_path / "audio.wav", cancel)
+        WhisperCliAdapter(settings).transcribe(tmp_path / "audio.wav", cancel)
     assert calls == ["kill", "wait", "close"]
 
 
@@ -135,6 +140,7 @@ def test_faster_whisper_reuses_model_until_idle_then_reloads_from_cache(tmp_path
     import huggingface_hub
     from huggingface_hub.errors import LocalEntryNotFoundError
 
+    monkeypatch.setenv("SAYSO_TINYASR_MANIFEST", str(tmp_path / "missing.json"))
     folder = tmp_path / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo" / "snapshots" / ("a" * 40)
     if cache != "missing":
         folder.mkdir(parents=True)
@@ -191,10 +197,12 @@ def test_faster_whisper_reuses_model_until_idle_then_reloads_from_cache(tmp_path
     monkeypatch.setattr(faster_whisper, "WhisperModel", Model)
     monkeypatch.setattr(faster_whisper, "download_model", download)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot)
-    whisper = FasterWhisper(FasterWhisperConfig("large-v3-turbo", "cpu", None, tmp_path, idle_timeout_seconds=20))
+    whisper = FasterWhisperAdapter(
+        FasterWhisperConfig("large-v3-turbo", "cpu", None, tmp_path, idle_timeout_seconds=20),
+    )
     assert whisper.model_status is adapters.ModelStatus.NOT_LOADED
     stages = []
-    whisper.load(stages.append)
+    whisper.prepare(stages.append)
     assert whisper.model_status is adapters.ModelStatus.LOADED
     initial_model = ref(whisper.model)
     for name in ("First", "Second"):
@@ -231,7 +239,7 @@ def test_faster_whisper_reuses_model_until_idle_then_reloads_from_cache(tmp_path
 
 
 def test_faster_whisper_does_not_evict_when_timeout_is_disabled(monkeypatch):
-    whisper = FasterWhisper(FasterWhisperConfig("small", "cpu", None, idle_timeout_seconds=0))
+    whisper = FasterWhisperAdapter(FasterWhisperConfig("small", "cpu", None, idle_timeout_seconds=0))
     model = whisper.model = object()
     monkeypatch.setattr(adapters, "monotonic", lambda: 86401)
     whisper.unload_if_idle()
@@ -288,9 +296,9 @@ def test_faster_whisper_repairs_damaged_snapshot_before_loading(tmp_path, monkey
     monkeypatch.setattr(faster_whisper, "download_model", lookup)
     monkeypatch.setattr(faster_whisper, "WhisperModel", load_model)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot)
-    whisper = FasterWhisper(FasterWhisperConfig("large-v3-turbo", "cpu", None, tmp_path))
+    whisper = FasterWhisperAdapter(FasterWhisperConfig("large-v3-turbo", "cpu", None, tmp_path))
     if cache == "same_size_after_idle":
-        whisper.load()
+        whisper.prepare()
         assert len(loads) == 1 and not downloads
         weights.write_bytes(b"!" * len(complete_weights))
         now += 600
@@ -299,14 +307,14 @@ def test_faster_whisper_repairs_damaged_snapshot_before_loading(tmp_path, monkey
 
     stages = []
     if cache != "repair_fails":
-        whisper.load(stages.append)
+        whisper.prepare(stages.append)
         assert whisper.model is not None
         assert [progress.stage for progress in stages] == [
             adapters.ModelSetupStage.DOWNLOADING, adapters.ModelSetupStage.LOADING,
         ]
     else:
         with pytest.raises(WorkError, match="incomplete"):
-            whisper.load()
+            whisper.prepare()
         assert whisper.model is None
         assert not loads
     assert downloads == ([False, True] if cache == "missing_and_truncated" else [True])

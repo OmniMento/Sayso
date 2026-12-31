@@ -12,7 +12,8 @@ from typing import Callable, Protocol
 from uuid import UUID, uuid4
 
 from .adapters import (
-    Cancelled, ModelSetupProgress, TextCleanup, WorkError, check_cancelled, clean_until_cancelled,
+    Cancelled, ModelSetupProgress, PreparableAsr, TextCleanup, WorkError, check_cancelled,
+    clean_until_cancelled,
 )
 from .config import ConfigError
 
@@ -136,17 +137,19 @@ class Controller:
         self.state = state
         self.view.status(state, message)
 
-    def prepare(self, load_model: Callable[[Callable[[ModelSetupProgress], None]], None]) -> None:
-        self._set_state(State.LOADING, "Preparing Whisper…")
-        self.executor.submit(self._load_model, load_model)
+    def prepare(self, adapter: PreparableAsr) -> None:
+        self._set_state(State.LOADING, f"Preparing {adapter.display_name}…")
+        self.executor.submit(self._prepare_adapter, adapter)
 
-    def _load_model(self, load_model: Callable[[Callable[[ModelSetupProgress], None]], None]) -> None:
+    def _prepare_adapter(self, adapter: PreparableAsr) -> None:
         try:
-            load_model(self.pipeline.events.put)
+            adapter.prepare(self.pipeline.events.put)
         except WorkError as exc:
             self.pipeline.events.put(Prepared(error=str(exc)))
         except Exception as exc:
-            self.pipeline.events.put(Prepared(error=f"Could not prepare Whisper ({type(exc).__name__})."))
+            self.pipeline.events.put(Prepared(
+                error=f"Could not prepare {adapter.display_name} ({type(exc).__name__}).",
+            ))
         else:
             self.pipeline.events.put(Prepared())
 

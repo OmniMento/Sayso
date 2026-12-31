@@ -2,7 +2,7 @@
   <img src="assets/sayso.png" alt="Sayso logo" width="112">
   <h1>Sayso</h1>
   <p><strong>Speak. Review. Paste.</strong></p>
-  <p>Local Whisper dictation with optional text cleanup and keyboard-first review.</p>
+  <p>Local dictation with optional text cleanup and keyboard-first review.</p>
   <p><a href="https://github.com/OmniMento/Sayso/releases">Windows downloads</a> · <a href="#development-install">Development install</a> · <a href="#publishing-a-windows-release">Publishing</a> · <a href="#code-signing-policy">Code signing policy</a></p>
 </div>
 
@@ -47,7 +47,7 @@ python3.14 -m venv .venv
 cp config.example.toml config.toml
 ```
 
-Set `[cleanup].enabled = false` for a first run using raw Whisper text, or
+Set `[cleanup].enabled = false` for a first run using the raw transcript, or
 configure a cleanup server. Start the app:
 
 ```powershell
@@ -86,7 +86,7 @@ re-enable it. If you move the portable folder, launch Sayso once in the new
 location to update its automatic entry. Look for **Sayso** in the Windows
 notification area (check the **^** hidden-icons menu). Click it to open Sayso.
 Closing the main window sends Sayso back to the background. Right-click the icon
-to see the Whisper model status or choose **Quit Sayso** to exit. The app also appears under
+to see the Faster Whisper model status or choose **Quit Sayso** to exit. The app also appears under
 **Processes → Sayso** (check **Background processes** when its window is hidden)
 and **Details → Sayso.exe**. The raw build above isn't managed by the updater.
 
@@ -195,10 +195,10 @@ Install the latest `Sayso-Setup.exe` once if you're using `v0.0.4` or earlier.
 Settings and model weights stay in
 `%LOCALAPPDATA%\Sayso`.
 
-## Whisper and microphone
+## Speech recognition and microphone
 
-The presets use [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
-directly from Python. On launch the app loads the model on a background
+Sayso defaults to [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+directly from Python. On launch the app loads the selected model on a background
 worker, downloading it to the Hugging Face cache if needed. Recording
 shortcuts become active once loading finishes. If the model needs to be
 downloaded, a setup window shows the download size and progress, then closes
@@ -254,6 +254,65 @@ generated files. whisper.cpp appends `.txt` to the `-of` basename, and the
 app reads that UTF-8 text file while discarding console output. For a CLI
 whose stdout contains only UTF-8 transcript text, set
 `transcript_source = "stdout"` and omit `transcript_file`.
+Older configs with `argv` and no `provider` still select `whisper_cli`.
+Install the executable and model yourself; Sayso does not download them.
+
+### TinyASR experiment (Windows x64)
+
+**Public auto-download is pending:** there is no published Sayso TinyASR helper.
+Build it locally and explicitly opt into a trusted local manifest. Select
+`tinyasr` with [the example config](config.tinyasr.example.toml). `en-ru-uk`
+requires one language (`en`, `ru`, or `uk`); `auto` is not supported. Sayso
+fetches only the helper, that pack, and Silero VAD. It verifies their size
+and SHA-256 before publishing them to
+`%LOCALAPPDATA%\Sayso\cache\tinyasr\v1` and checks cached bytes before each job.
+After setup, the same manifest and verified cache work offline. Each
+dictation runs a separate helper process.
+
+From the repository root in PowerShell, with the development Python
+environment above, Rust stable (MSVC x64), and Visual Studio C++ Build
+Tools with a Windows SDK. The first Cargo fetch of the pinned upstream
+Git repository can be large because upstream tracks model files there:
+
+```powershell
+Push-Location tools/sayso-tinyasr
+cargo test --locked
+cargo build --release --locked
+Pop-Location
+
+$python = ".\.venv\Scripts\python.exe"
+$dev = Join-Path $env:TEMP "sayso-tinyasr-dev"
+New-Item -ItemType Directory -Force $dev | Out-Null
+$env:SAYSO_TINYASR_MANIFEST = Join-Path $dev "assets.json"
+& $python .\tools\sayso-tinyasr\local-manifest.py --output $env:SAYSO_TINYASR_MANIFEST
+$config = Join-Path $dev "config.toml"
+Copy-Item .\config.tinyasr.example.toml $config
+```
+
+The manifest script hashes the release helper you built. It uses the
+checked-in model and VAD pins; add `--assets-dir C:\path\to\assets` if you
+already have the exact `en-ru-uk.tzf.gz` and `silero_vad.onnx.gz` files.
+Those local files are still checked against the published pins. Set
+`SAYSO_TINYASR_MANIFEST` only to manifests you trust: the helper hash in an
+override identifies the executable you authorize Sayso to run.
+
+To run the helper directly before launching Sayso, populate the verified
+cache and point it at a short, non-private mono 16 kHz PCM16 WAV:
+
+```powershell
+$helper, $model, $vad = & $python -c "from voice_input.tinyasr_assets import TinyAsrAssets; print(*TinyAsrAssets.for_model('en-ru-uk').resolve(lambda *_: None, lambda: None), sep='\n')"
+$wav = "C:\path\to\sample.wav"
+& $helper --model $model --vad $vad --language en --audio $wav
+& $python -m voice_input --config $config
+```
+
+You can instead launch Sayso directly and let its background setup
+download the pinned files. The helper also accepts raw `.tzf` and `.onnx`
+files when invoked directly. Neither the executable nor weights are
+included in the Sayso app bundle. To enable public setup, publish a
+Windows x64 helper built from the locked sources, then add its immutable
+HTTPS URL, byte size, and SHA-256 under `helpers.windows-x86_64` in
+[`voice_input/tinyasr_manifest.py`](voice_input/tinyasr_manifest.py).
 
 ### Microphone
 

@@ -5,12 +5,62 @@ from types import SimpleNamespace
 
 import pytest
 
-from voice_input import __main__ as cli
+from voice_input import __main__ as cli, adapters
 from voice_input.config import ConfigError, cleanup_endpoint, load_config, save_auto_update
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ASR = '[asr]\nargv = ["whisper", "{audio}"]\n'
+
+
+@pytest.mark.parametrize(("section", "adapter_type"), [
+    ("", adapters.FasterWhisperAdapter),
+    ('[asr]\nprovider = "faster_whisper"\n', adapters.FasterWhisperAdapter),
+    (ASR, adapters.WhisperCliAdapter),
+    (ASR + 'provider = "whisper_cli"\n', adapters.WhisperCliAdapter),
+    ('[asr]\nprovider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "uk"\n', adapters.TinyAsrAdapter),
+])
+def test_provider_selection_is_lazy(tmp_path, monkeypatch, section, adapter_type):
+    for module in ("faster_whisper", "huggingface_hub"):
+        monkeypatch.setitem(sys.modules, module, None)
+    monkeypatch.setenv("SAYSO_TINYASR_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "cache"))
+    path = tmp_path / "config.toml"
+    path.write_text(section + "\n[cleanup]\nenabled = false\n", encoding="utf-8")
+    assert isinstance(adapters.make_asr_adapter(load_config(path).asr), adapter_type)
+    assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize(("section", "error"), [
+    ('provider = "unknown"\n', "provider"),
+    ('provider = "faster_whisper"\nargv = ["whisper", "{audio}"]\n', "Unknown setting"),
+    ('provider = "whisper_cli"\nargv = ["whisper", "{audio}"]\nlanguage = "en"\n', "Unknown setting"),
+    ('provider = "tinyasr"\nmodel = "en-ru-uk"\n', "language"),
+    ('provider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "auto"\n', "language"),
+    ('provider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "de"\n', "language"),
+    ('provider = "tinyasr"\nmodel = "unknown"\nlanguage = "en"\n', "model"),
+    ('provider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "en"\ndevice = "cpu"\n', "Unknown setting"),
+])
+def test_invalid_asr_settings(tmp_path, section, error):
+    path = tmp_path / "config.toml"
+    path.write_text(f"[asr]\n{section}\n[cleanup]\nenabled = false\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=error):
+        load_config(path)
+
+
+def test_cleanup_does_not_initialize_tinyasr(monkeypatch, tmp_path):
+    monkeypatch.setenv("SAYSO_TINYASR_MANIFEST", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(adapters, "make_asr_adapter", lambda _: pytest.fail("Cleanup created ASR"))
+    monkeypatch.setitem(sys.modules, "voice_input.desktop", None)
+    monkeypatch.setattr(sys, "argv", [
+        "voice_input", "cleanup", "--config", str(ROOT / "config.tinyasr.example.toml"),
+    ])
+    raw = "Привіт, світе!".encode()
+    output = BytesIO()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(raw)))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=output))
+    assert cli.main() == 0
+    assert output.getvalue() == raw
 
 
 @pytest.mark.parametrize("url", [

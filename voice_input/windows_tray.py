@@ -10,7 +10,7 @@ import win32api
 import win32con as win
 import win32gui as gui
 
-from .adapters import FasterWhisper, ModelStatus
+from .adapters import IdleUnloadAsr, ModelStatus
 from .version import version_label
 from .windows_focus import activate_window
 
@@ -24,9 +24,9 @@ TRAY_MESSAGE = win.WM_APP + 1
 
 
 class WindowsTray:
-    def __init__(self, root: tk.Tk, icon: Path, whisper: FasterWhisper | None, open_history: Callable[[], None]):
+    def __init__(self, root: tk.Tk, icon: Path, model: IdleUnloadAsr | None, open_history: Callable[[], None]):
         self.root = root
-        self.whisper = whisper
+        self.model = model
         self.open_history = open_history
         self.window = 0
         self.icon = 0
@@ -95,14 +95,14 @@ class WindowsTray:
         try:
             gui.AppendMenu(menu, win.MF_STRING, MENU_OPEN, f"Open Sayso — {version_label()}")
             gui.AppendMenu(menu, win.MF_STRING, MENU_HISTORY, "History")
-            if self.whisper is not None:
-                status = self.whisper.model_status
+            if self.model is not None:
+                status = self.model.model_status
                 description = {
                     ModelStatus.NOT_LOADED: "not loaded",
                     ModelStatus.LOADED: "loaded",
                     ModelStatus.UNLOADED: "unloaded to free memory",
                 }[status]
-                label = f"Whisper: {self.whisper.settings.model} ({description})"
+                label = f"{self.model.display_name}: {self.model.model_name} ({description})"
                 flags = win.MF_STRING if status is ModelStatus.LOADED else win.MF_GRAYED
                 gui.AppendMenu(menu, flags, MENU_MODEL, label)
             gui.AppendMenu(menu, win.MF_SEPARATOR, 0, "")

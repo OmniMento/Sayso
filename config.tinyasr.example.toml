@@ -1,0 +1,8 @@
+[asr]
+provider = "tinyasr"
+model = "en-ru-uk"
+language = "en"
+timeout_seconds = 180
+
+[cleanup]
+enabled = false

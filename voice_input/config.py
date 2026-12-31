@@ -49,7 +49,7 @@ class Audio:
 
 
 @dataclass(frozen=True)
-class Asr:
+class WhisperCliConfig:
     argv: tuple[str, ...]
     cwd: Path
     timeout_seconds: float
@@ -63,6 +63,17 @@ class FasterWhisperConfig:
     language: str | None
     cache_dir: Path | None = None
     idle_timeout_seconds: float = 600
+
+
+@dataclass(frozen=True)
+class TinyAsrConfig:
+    model: str
+    language: str
+    timeout_seconds: float
+
+
+AsrConfig = FasterWhisperConfig | WhisperCliConfig | TinyAsrConfig
+TINYASR_LANGUAGES = {"en-ru-uk": ("en", "ru", "uk")}
 
 
 @dataclass(frozen=True)
@@ -92,7 +103,7 @@ class Cleanup:
 class Config:
     hotkeys: Hotkeys
     audio: Audio
-    asr: Asr | FasterWhisperConfig
+    asr: AsrConfig
     cleanup: Cleanup
     auto_update: bool = False
 
@@ -118,7 +129,7 @@ class Section:
             raise ConfigError(f"[{self.name}].{key} must be between {minimum} and {maximum}.")
         return float(value)
 
-    def choice(self, key: str, default: str, *allowed: str) -> str:
+    def choice(self, key: str, default: str | None, *allowed: str) -> str:
         value = self.get(key, (str,), default)
         if value not in allowed:
             raise ConfigError(f"[{self.name}].{key} must be one of: {', '.join(allowed)}.")
@@ -151,27 +162,32 @@ def cleanup_endpoint(value: str, allow_remote: bool) -> httpx.URL:
     return url
 
 
-def load_asr(whisper: Section, base: Path) -> Asr | FasterWhisperConfig:
-    default = "whisper_cli" if "argv" in whisper.values else "faster_whisper"
-    provider = whisper.choice("provider", default, "faster_whisper", "whisper_cli")
+def load_asr(section: Section, base: Path) -> AsrConfig:
+    default = "whisper_cli" if "argv" in section.values else "faster_whisper"
+    provider = section.choice("provider", default, "faster_whisper", "whisper_cli", "tinyasr")
+    if provider == "tinyasr":
+        model = section.choice("model", None, *TINYASR_LANGUAGES)
+        language = section.choice("language", None, *TINYASR_LANGUAGES[model])
+        return TinyAsrConfig(model, language, section.number("timeout_seconds", 180, 0.1, 3600))
+
     if provider == "faster_whisper":
-        model = whisper.get("model", (str,), "large-v3-turbo")
+        model = section.get("model", (str,), "large-v3-turbo")
         if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", model, flags=re.ASCII):
             raise ConfigError("[asr].model must be a faster-whisper model name or Hub repository ID.")
-        language = whisper.get("language", (str,), "auto")
+        language = section.get("language", (str,), "auto")
         if language != "auto" and not re.fullmatch(r"[a-z]{2,3}", language):
             raise ConfigError("[asr].language must be 'auto' or a Whisper language code.")
-        cache_dir = whisper.get("cache_dir", (str, type(None)))
+        cache_dir = section.get("cache_dir", (str, type(None)))
         if cache_dir is not None and not cache_dir.strip():
             raise ConfigError("[asr].cache_dir must be a directory path.")
         return FasterWhisperConfig(
-            model, whisper.choice("device", "cpu", "cpu", "cuda"),
+            model, section.choice("device", "cpu", "cpu", "cuda"),
             None if language == "auto" else language,
             base / cache_dir if cache_dir is not None else None,
-            whisper.number("idle_timeout_seconds", 600, 0, 86400),
+            section.number("idle_timeout_seconds", 600, 0, 86400),
         )
 
-    argv = whisper.get("argv", (list,))
+    argv = section.get("argv", (list,))
     if (
         not argv or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
         or not argv[0].strip() or not any("{audio}" in arg for arg in argv[1:])
@@ -179,8 +195,8 @@ def load_asr(whisper: Section, base: Path) -> Asr | FasterWhisperConfig:
     ):
         raise ConfigError("[asr].argv needs an executable (no batch files) and an argument "
                           "containing {audio}.")
-    source = whisper.choice("transcript_source", "stdout", "stdout", "file")
-    filename = whisper.get("transcript_file", (str,), "")
+    source = section.choice("transcript_source", "stdout", "stdout", "file")
+    filename = section.get("transcript_file", (str,), "")
     transcript_file = Path(filename)
     if source == "file" and (
         transcript_file == Path(".") or transcript_file.anchor
@@ -188,10 +204,10 @@ def load_asr(whisper: Section, base: Path) -> Asr | FasterWhisperConfig:
         or ":" in filename
     ):
         raise ConfigError("[asr].transcript_file must name a file inside the job directory.")
-    if source == "stdout" and "transcript_file" in whisper.values:
+    if source == "stdout" and "transcript_file" in section.values:
         raise ConfigError("Set [asr].transcript_file only in file mode.")
-    return Asr(tuple(argv), base, whisper.number("timeout_seconds", 180, 0.1, 3600),
-               transcript_file if source == "file" else None)
+    return WhisperCliConfig(tuple(argv), base, section.number("timeout_seconds", 180, 0.1, 3600),
+                            transcript_file if source == "file" else None)
 
 
 def load_config(path: Path) -> Config:
@@ -222,8 +238,8 @@ def load_config(path: Path) -> Config:
         raise ConfigError("[audio].device must be a device name or nonnegative index.")
     audio = Audio(device, sound.number("max_duration_seconds", 120, 0.1, 3600))
 
-    whisper = Section(document, "asr")
-    asr = load_asr(whisper, base)
+    asr_section = Section(document, "asr")
+    asr = load_asr(asr_section, base)
 
     text = Section(document, "cleanup")
     text.choice("provider", "openai", "openai")
@@ -257,7 +273,7 @@ def load_config(path: Path) -> Config:
         cleanup.auth_headers()
     updates = Section(document, "updates")
     auto_update = updates.get("automatic", (bool,), False)
-    for section in (keys, sound, whisper, text, updates):
+    for section in (keys, sound, asr_section, text, updates):
         section.check_keys()
     return Config(hotkeys, audio, asr, cleanup, auto_update)
 

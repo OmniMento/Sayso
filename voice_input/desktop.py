@@ -13,9 +13,10 @@ import tkinter as tk
 from typing import Callable, TypeVar
 
 from .adapters import (
-    FasterWhisper, ModelSetupProgress, ModelSetupStage, OpenAICleanup, WorkError, record_wav, transcribe,
+    IdleUnloadAsr, ModelSetupProgress, ModelSetupStage, OpenAICleanup, PreparableAsr, WorkError,
+    make_asr_adapter, record_wav,
 )
-from .config import Config, FasterWhisperConfig, Hotkeys, Shortcut, save_auto_update
+from .config import Config, Hotkeys, Shortcut, save_auto_update
 from .desktop_art import (
     AMBER, ASSETS, BACKGROUND, BORDER, FONT, LAVENDER, LIGHT_ON_VIOLET, MINT, MUTED, PANEL, TEXT,
     CanvasButton, ProgressTrack, brand, label, ripple, rounded, scroll_track, surface,
@@ -393,22 +394,28 @@ class DictationWindow:
 
 
 class ModelSetupWindow:
-    def __init__(self, root: tk.Tk, model_name: str | None):
+    def __init__(self, root: tk.Tk, engine_name: str, model_name: str):
+        self.engine_name = engine_name
         self.window = tk.Toplevel(root, background=BACKGROUND)
-        self.window.title("Sayso — Whisper setup")
+        self.window.title(f"Sayso — {engine_name} setup")
         self.window.resizable(False, False)
         self.window.protocol("WM_DELETE_WINDOW", self.window.withdraw)
         self.window.bind("<Escape>", lambda _event: self.window.withdraw())
-        self.task = TaskPanel(self.window, "LOCAL MODEL SETUP", "Preparing Whisper…", model_name or "")
+        self.task = TaskPanel(self.window, "LOCAL MODEL SETUP", f"Preparing {engine_name}…", model_name)
 
     def update(self, progress: ModelSetupProgress) -> None:
         if progress.stage is ModelSetupStage.LOADING:
-            self.task.card.itemconfigure(self.task.message, text="Loading Whisper model…")
+            self.task.card.itemconfigure(self.task.message, text=f"Loading {self.engine_name} model…")
             self.task.card.itemconfigure(self.task.amount, text="")
             self.task.progress.set_fraction(None)
             return
-        self.task.card.itemconfigure(self.task.message, text="Downloading Whisper model…")
-        self.task.update_download(progress.downloaded_bytes, progress.total_bytes)
+        item = "assets" if progress.asset_name else "model"
+        self.task.card.itemconfigure(self.task.message, text=f"Downloading {self.engine_name} {item}…")
+        if progress.asset_name:
+            self.task.card.itemconfigure(self.task.detail, text=progress.asset_name)
+        self.task.update_download(
+            progress.downloaded_bytes, progress.total_bytes, unit="MB" if progress.asset_name else "GB",
+        )
 
     def close(self) -> None:
         self.task.close()
@@ -442,9 +449,12 @@ def shortcut_text(shortcut: Shortcut) -> str:
 
 
 class DesktopView:
-    def __init__(self, root: tk.Tk, pipeline: Pipeline, history: TranscriptHistory, model_name: str | None = None):
+    def __init__(
+        self, root: tk.Tk, pipeline: Pipeline, history: TranscriptHistory,
+        setup_display: tuple[str, str] | None = None,
+    ):
         self.root = root
-        self.model_name = model_name
+        self.setup_display = setup_display
         self.history = history
         self.history_window: HistoryWindow | None = None
         self.dictation: DictationWindow | None = None
@@ -545,8 +555,10 @@ class DesktopView:
         )
 
     def model_setup(self, progress: ModelSetupProgress) -> None:
+        if self.setup_display is None:
+            return
         if self.setup is None:
-            self.setup = ModelSetupWindow(self.root, self.model_name)
+            self.setup = ModelSetupWindow(self.root, *self.setup_display)
         self.setup.update(progress)
 
     def open_review(self, text: str, *, cleanup_failed: bool = False) -> None:
@@ -579,6 +591,9 @@ def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
         ):
             return
 
+    adapter = make_asr_adapter(config.asr)
+    preparable = adapter if isinstance(adapter, PreparableAsr) else None
+    idle_model = adapter if isinstance(adapter, IdleUnloadAsr) else None
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -593,21 +608,22 @@ def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
         logo = tk.PhotoImage(file=str(ASSETS / "sayso.png"))
         root.iconphoto(True, logo.subsample(8))
     events: EventQueue = SimpleQueue()
-    whisper = FasterWhisper(config.asr) if isinstance(config.asr, FasterWhisperConfig) else None
     pipeline = Pipeline(
         partial(record_wav, config.audio),
-        whisper.transcribe if whisper is not None else partial(transcribe, config.asr),
+        adapter.transcribe,
         OpenAICleanup(config.cleanup) if config.cleanup.enabled else None,
         events,
     )
-    view = DesktopView(root, pipeline, TranscriptHistory(history_path()),
-                       model_name=whisper.settings.model if whisper else None)
+    view = DesktopView(
+        root, pipeline, TranscriptHistory(history_path()),
+        setup_display=(preparable.display_name, preparable.model_name) if preparable is not None else None,
+    )
     updates = (
         UpdateControls(root, update_config, update_folder, installed, config.auto_update)
         if update_config is not None and installed is not None else None
     )
-    if whisper is not None:
-        view.controller.prepare(whisper.load)
+    if preparable is not None:
+        view.controller.prepare(preparable)
 
     listener = None
     if not config.hotkeys.enabled:
@@ -657,22 +673,22 @@ def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
 
     idle_check: Future[None] | None = None
 
-    def check_whisper_idle(whisper: FasterWhisper) -> None:
+    def check_model_idle(model: IdleUnloadAsr) -> None:
         nonlocal idle_check
         if idle_check is None or idle_check.done():
             # Keep eviction on the job worker and don't queue more checks while it is busy.
-            idle_check = view.controller.executor.submit(whisper.unload_if_idle)
-        root.after(1000, check_whisper_idle, whisper)
+            idle_check = view.controller.executor.submit(model.unload_if_idle)
+        root.after(1000, check_model_idle, model)
 
     try:
         if sys.platform == "win32":
             try:
-                tray = WindowsTray(root, ASSETS / "sayso.ico", whisper, view.open_history)
+                tray = WindowsTray(root, ASSETS / "sayso.ico", idle_model, view.open_history)
             except (OSError, pywintypes.error):
                 logging.getLogger(__name__).warning("Could not start the Sayso tray.", exc_info=True)
                 root.deiconify()
-        if whisper is not None and whisper.settings.idle_timeout_seconds:
-            root.after(1000, check_whisper_idle, whisper)
+        if idle_model is not None and idle_model.idle_unload_enabled:
+            root.after(1000, check_model_idle, idle_model)
         root.after(20, drain)
         root.mainloop()
     finally:

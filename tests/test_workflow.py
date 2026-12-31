@@ -3,6 +3,7 @@ from collections import deque
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -67,7 +68,7 @@ def until(controller, events, state):
 
 def test_recording_waits_for_model_preload(app):
     controller, view, events = app(lambda *_: True, lambda *_: "Ready to dictate.")
-    controller.prepare(lambda _report_setup: None)
+    controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=lambda _report_setup: None))
     controller.handle(Hotkey.TOGGLE)
     assert controller.state is State.LOADING
     until(controller, events, State.IDLE)
