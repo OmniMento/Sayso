@@ -14,13 +14,30 @@ abort = "Ctrl+Y"
 # device = 1
 max_duration_seconds = 120
 
+# Speech-to-text providers: whisper_cpp, whisper_cli, tinyasr.
+# To switch, comment out the entire active [asr] block and uncomment one
+# alternative below. Only one [asr] block can be active.
 [asr]
-provider = "faster_whisper"
-model = "large-v3-turbo" # A faster-whisper model name or Hugging Face repository ID.
-device = "cpu" # Use "cuda" with the required NVIDIA runtime libraries.
+provider = "whisper_cpp"
+model = "large-v3-turbo" # Downloads ~1.62 GB on first use; see README for smaller models.
 language = "auto"
 cache_dir = "models" # Stored beside this config; kept across app updates.
-idle_timeout_seconds = 600 # Unload Whisper after this much idle time; 0 keeps it loaded.
+timeout_seconds = 180
+
+# Whisper CLI: install whisper.cpp and its model yourself.
+# [asr]
+# provider = "whisper_cli"
+# argv = ["whisper-cli.exe", "-m", "./models/ggml-base.en.bin", "-f", "{audio}", "-otxt", "-of", "{output_dir}/transcript"]
+# timeout_seconds = 180
+# transcript_source = "file"
+# transcript_file = "transcript.txt"
+
+# TinyASR: Windows x64 only. The helper is bundled; models download on first use.
+# [asr]
+# provider = "tinyasr"
+# model = "en-ru-uk"
+# language = "en" # Choose en, ru or uk. "auto" is unsupported.
+# timeout_seconds = 180
 
 [cleanup]
 # Change enabled to true and uncomment the settings for your backend.
@@ -30,5 +47,7 @@ enabled = false
 # model = "your-model-id"
 # system_prompt = "Clean up the dictated text. Preserve its language and meaning. Return only the edited text."
 # auth_mode = "none" # Also supports "bearer" or "api-key".
+# For bearer or api-key, a nonempty auth_key takes precedence over auth_env.
 # auth_env = "SAYSO_API_KEY" # Name of the environment variable containing the key.
+# auth_key = "your-api-key" # Stored in plain text; keep this config private.
 # allow_remote = true # Required for non-loopback URLs.

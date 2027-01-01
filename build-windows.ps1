@@ -10,6 +10,9 @@ $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $assets = Join-Path $PSScriptRoot 'assets'
 $versionTemplate = Join-Path $PSScriptRoot 'windows\sayso-version.txt'
 $configExample = Join-Path $PSScriptRoot 'windows\config.example.toml'
+$tinyasrHelper = Join-Path $PSScriptRoot 'tools\sayso-tinyasr\target\release\sayso-tinyasr.exe'
+$tinyasrLicenses = Join-Path $PSScriptRoot 'build\tinyasr-licenses'
+$whisperDir = Join-Path $PSScriptRoot 'build\whisper-b5907'
 
 $OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 if (Test-Path -LiteralPath (Join-Path $OutputDirectory 'Sayso\config.toml')) {
@@ -18,6 +21,17 @@ if (Test-Path -LiteralPath (Join-Path $OutputDirectory 'Sayso\config.toml')) {
 
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    Push-Location (Join-Path $PSScriptRoot 'tools\sayso-tinyasr')
+    try {
+        cargo build --release --locked
+        if ($LASTEXITCODE -ne 0) { throw 'TinyASR helper build failed.' }
+    } finally {
+        Pop-Location
+    }
+    & $python (Join-Path $PSScriptRoot 'tools\prepare-tinyasr-licenses.py')
+    if ($LASTEXITCODE -ne 0) { throw 'TinyASR license collection failed.' }
+    & $python (Join-Path $PSScriptRoot 'tools\prepare-whisper.py')
+    if ($LASTEXITCODE -ne 0) { throw 'whisper.cpp runtime setup failed.' }
     New-Item -ItemType Directory -Force -Path build | Out-Null
     $versionFile = Join-Path $PSScriptRoot 'build\sayso-version.txt'
     $versionTuple = $Version.Replace('.', ', ') + ', 0'
@@ -29,7 +43,9 @@ try {
         --add-data "$(Join-Path $assets 'sayso.ico'):assets" `
         --add-data "$(Join-Path $assets 'sayso.png'):assets" `
         --add-data "${configExample}:windows" `
-        --collect-data faster_whisper --copy-metadata faster_whisper `
+        --add-data "${tinyasrHelper}:tinyasr" `
+        --add-data "${tinyasrLicenses}:tinyasr-licenses" `
+        --add-data "${whisperDir}:whisper" `
         --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 `
         --distpath $OutputDirectory --specpath build launch_voice_input.pyw
     if ($LASTEXITCODE -ne 0) {

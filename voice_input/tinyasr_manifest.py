@@ -7,7 +7,7 @@ _MODEL_BASE = (
 
 MANIFEST = {
     "version": 1,
-    # Public auto-download is pending publication of the Sayso helper.
+    # The release helper is bundled; explicit development manifests may override it.
     "helpers": {},
     "models": {
         "en-ru-uk": {

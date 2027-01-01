@@ -96,6 +96,31 @@ def test_first_download_and_offline_cache_hit(manifest, tmp_path, monkeypatch):
     assert {path.read_bytes() for path in cache.glob("*/*")} == set(FILES.values())
 
 
+def test_bundled_helper_and_selected_models_work_without_manifest_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("SAYSO_TINYASR_MANIFEST", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setattr(tinyasr_assets, "helper_platform", lambda: "windows-x86_64")
+    helper = tmp_path / "bundled.exe"
+    helper.write_bytes(FILES["/helper"])
+    monkeypatch.setattr(tinyasr_assets, "bundled_helper", lambda: helper)
+    requests = []
+    with serve_assets(FILES, requests) as base:
+        def entry(name):
+            data = FILES[name]
+            return {"url": base + name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        monkeypatch.setattr(tinyasr_assets, "validate_url", lambda *_: None)
+        monkeypatch.setattr(tinyasr_assets, "MANIFEST", {
+            "version": 1, "helpers": {}, "models": {"en-ru-uk": entry("/pack")}, "vad": entry("/vad"),
+        })
+        asr = TinyAsrAdapter(TinyAsrConfig("en-ru-uk", "en", 5))
+        asr.prepare()
+    assert requests == ["/pack", "/vad"]
+    assert {path.read_bytes() for path in (tmp_path / "local").rglob("*") if path.is_file()} == {
+        FILES["/pack"], FILES["/vad"],
+    }
+    assert asr.assets.resolve(lambda *_: None, lambda: None)[0] == helper
+
+
 @pytest.mark.parametrize(("data", "message"), [
     (b"x" * len(FILES["/helper"]), "SHA-256 checksum mismatch"),
     (b"partial", "download is incomplete"),
@@ -126,14 +151,15 @@ def test_damaged_cached_helper_cannot_run_offline(manifest, tmp_path, monkeypatc
     assert not list((tmp_path / "local").rglob("*.part"))
 
 
-def test_public_download_pending_and_unsupported_platform(monkeypatch):
+def test_missing_bundled_helper_and_unsupported_platform(monkeypatch, tmp_path):
     monkeypatch.delenv("SAYSO_TINYASR_MANIFEST", raising=False)
     asr = TinyAsrAdapter(TinyAsrConfig("en-ru-uk", "en", 5))
     monkeypatch.setattr(tinyasr_assets.platform, "machine", lambda: "unsupported")
     with pytest.raises(WorkError, match="unsupported"):
         asr.prepare()
     monkeypatch.setattr(tinyasr_assets, "helper_platform", lambda: "windows-x86_64")
-    with pytest.raises(WorkError, match="public auto-download is pending"):
+    monkeypatch.setattr(tinyasr_assets, "bundled_helper", lambda: tmp_path / "missing.exe")
+    with pytest.raises(WorkError, match="helper is missing"):
         asr.prepare()
 
 

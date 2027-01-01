@@ -10,12 +10,13 @@ abort = "Ctrl+Y"
 # device = 1
 max_duration_seconds = 120
 
+# Speech-to-text providers: whisper_cpp, whisper_cli, tinyasr.
+# See config.example.toml for alternate [asr] blocks and their settings.
 [asr]
-provider = "faster_whisper"
+provider = "whisper_cpp"
 # model = "large-v3-turbo" # Default; uncomment to select a different Whisper model.
-device = "cpu" # Use "cuda" with the required NVIDIA runtime libraries.
 language = "auto"
-idle_timeout_seconds = 600 # Unload Whisper after this much idle time; 0 keeps it loaded.
+timeout_seconds = 180
 
 [cleanup]
 enabled = true
@@ -23,6 +24,9 @@ provider = "openai"
 model = "qwen2.5-3b-instruct"
 endpoint = "http://127.0.0.1:1234/v1/chat/completions"
 auth_mode = "none"
+# For bearer or api-key, a nonempty auth_key takes precedence over auth_env.
+# auth_env = "CLEANUP_API_KEY" # Name of the environment variable containing the key.
+# auth_key = "your-api-key" # Stored in plain text; keep this config private.
 allow_remote = false
 timeout_seconds = 60
 temperature = 0

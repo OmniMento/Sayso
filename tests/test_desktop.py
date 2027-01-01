@@ -1,10 +1,11 @@
 from concurrent.futures import Future
+from contextlib import nullcontext
 from queue import SimpleQueue
 from types import SimpleNamespace
 
 import pytest
 
-from voice_input import desktop
+from voice_input import __main__ as cli, desktop, desktop_instance
 from voice_input.adapters import ModelSetupProgress, ModelSetupStage, WorkError
 from voice_input.history import TranscriptHistory
 from voice_input.workflow import Finished, Hotkey, Pipeline, Progress, State
@@ -197,11 +198,62 @@ def desktop_app(monkeypatch, tmp_path):
 
     pipeline = Pipeline(record, lambda *_: "First line.\r\n\r\nSecond line.\r\n", None, events)
     history = TranscriptHistory(tmp_path / "history.sqlite3")
-    view = desktop.DesktopView(root, pipeline, history, setup_display=("Test ASR", "custom/model"))
+    view = desktop.DesktopView(
+        root, pipeline, history, config_path=tmp_path / "config.toml",
+        setup_display=("Test ASR", "custom/model"),
+    )
     try:
         yield view, events
     finally:
         view.controller.shutdown()
+
+
+def test_open_config_uses_current_launch_path(desktop_app, monkeypatch):
+    view, _ = desktop_app
+    view.config_path.write_text('[cleanup]\nenabled = false\n', encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda argv, **_: calls.append(argv))
+    assert view.root.invoke_button("Open config")
+    assert len(calls) == 1 and calls[0][-1] == str(view.config_path)
+    assert view.controller.state is State.IDLE
+
+
+def test_incompatible_asr_opens_main_window_without_starting_recording(desktop_app, tmp_path, monkeypatch):
+    valid_view, _ = desktop_app
+    root = Root()
+    config = tmp_path / "bad config.toml"
+    config.write_text(
+        '[asr]\nprovider = "whisper_cpp"\nmodel = "en-ru-uk"\n[cleanup]\nenabled = false\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(desktop_instance, "desktop_instance", lambda: nullcontext(True))
+    monkeypatch.setattr(desktop, "create_main_window", lambda: root)
+    monkeypatch.setattr(desktop, "make_asr_adapter", lambda *_: pytest.fail("Invalid config initialized ASR"))
+    monkeypatch.setattr(desktop, "start_listener", lambda *_: pytest.fail("Invalid config started hotkeys"))
+    monkeypatch.setattr(desktop.sys, "argv", ["voice_input", "--config", str(config)])
+    opened = []
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda argv, **_: opened.append(argv[-1]))
+    views = []
+
+    def create_view(root, pipeline, history, **kwargs):
+        view = type(valid_view)(root, pipeline, history, **kwargs)
+        views.append(view)
+        return view
+
+    def mainloop():
+        view, = views
+        assert view.controller is None
+        assert not view.toggle_button.enabled and not view.abort_button.enabled
+        message = view.status_panel.items[view.message]["text"]
+        assert "en-ru-uk" in message and "is a TinyASR pack" in message
+        assert view.root.invoke_button("Open config")
+
+    monkeypatch.setattr(desktop, "DesktopView", create_view)
+    monkeypatch.setattr(root, "mainloop", mainloop, raising=False)
+    monkeypatch.setattr(root, "quit", lambda: None, raising=False)
+    monkeypatch.setattr(root, "deiconify", lambda: None, raising=False)
+    assert cli.main() == 1
+    assert opened == [str(config)] and root.destroyed
 
 
 @pytest.fixture
@@ -227,7 +279,7 @@ def review_app(desktop_app):
 def test_model_setup_shows_current_stage_and_closes(desktop_app, failed):
     view, events = desktop_app
 
-    def load(report_setup):
+    def load(report_setup, _cancel):
         report_setup(ModelSetupProgress(ModelSetupStage.DOWNLOADING))
         report_setup(ModelSetupProgress(ModelSetupStage.DOWNLOADING, 650_000_000, 1_620_000_000))
         if failed:
@@ -236,6 +288,8 @@ def test_model_setup_shows_current_stage_and_closes(desktop_app, failed):
 
     view.controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=load))
     assert view.setup is None
+    view.controller.toggle()
+    assert not view.recording_border.edges and view.abort_button.enabled
     view.controller.handle(events.get(timeout=3))
     setup = view.setup
     task = setup.task
@@ -255,7 +309,7 @@ def test_model_setup_shows_current_stage_and_closes(desktop_app, failed):
     view.controller.handle(events.get(timeout=3))
     assert view.setup is None and setup.window.destroyed
     assert task.progress.task is None
-    assert view.status_panel.items[view.message]["text"] == ("Download failed." if failed else "Ready.")
+    assert view.status_panel.items[view.message]["text"] == ("Download failed." if failed else "Recording…")
 
 
 @pytest.mark.parametrize("automatic", [False, True])

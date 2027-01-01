@@ -4,12 +4,10 @@ import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
-import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
-from stat import S_ISREG
 import subprocess
 from tempfile import TemporaryFile
 from threading import Event
@@ -19,8 +17,9 @@ import wave
 
 import httpx
 
-from .config import AsrConfig, Audio, Cleanup, FasterWhisperConfig, TinyAsrConfig, WhisperCliConfig
+from .config import AsrConfig, Audio, Cleanup, TinyAsrConfig, WhisperCliConfig, WhisperCppConfig
 from .tinyasr_assets import AssetError, TinyAsrAssets
+from .whisper_assets import WhisperAssetError, bundled_executable, resolve_model, resolve_vad
 
 
 POLL_SECONDS = 0.05
@@ -160,12 +159,6 @@ class ModelSetupStage(Enum):
     LOADING = auto()
 
 
-class ModelStatus(Enum):
-    NOT_LOADED = auto()
-    LOADED = auto()
-    UNLOADED = auto()
-
-
 @dataclass(frozen=True)
 class ModelSetupProgress:
     stage: ModelSetupStage
@@ -183,209 +176,50 @@ class PreparableAsr(AsrAdapter, Protocol):
     def display_name(self) -> str: ...
     @property
     def model_name(self) -> str: ...
-    def prepare(self, report_setup: SetupReporter | None = None) -> None: ...
+    def prepare(self, report_setup: SetupReporter | None = None, cancel: Event | None = None) -> None: ...
 
 
-@runtime_checkable
-class IdleUnloadAsr(PreparableAsr, Protocol):
-    @property
-    def model_status(self) -> ModelStatus: ...
-    @property
-    def idle_unload_enabled(self) -> bool: ...
-    def unload_if_idle(self) -> None: ...
+class WhisperCppAdapter:
+    display_name = "whisper.cpp"
 
-
-WHISPER_REQUIRED_FILES = ("config.json", "model.bin", "tokenizer.json")
-WHISPER_DOWNLOAD_PATTERNS = (*WHISPER_REQUIRED_FILES, "preprocessor_config.json", "vocabulary.*")
-
-
-def check_whisper_snapshot(folder: Path) -> tuple[bool, tuple[str, ...]]:
-    """Return whether files or metadata are missing, and which files are damaged."""
-    from huggingface_hub._tree_cache import read_tree_cache
-    from huggingface_hub.utils import filter_repo_objects
-
-    # The public cached-tree API in Hub 2.8 omits LFS checksums, including model.bin's.
-    files = read_tree_cache(str(folder.parent.parent), folder.name)
-    if files is None:
-        return True, ()
-
-    missing = not all(name in files for name in WHISPER_REQUIRED_FILES)
-    damaged = []
-    for name in filter_repo_objects(files, allow_patterns=WHISPER_DOWNLOAD_PATTERNS):
-        if any(separator in name for separator in ("/", "\\", ":")):
-            continue
-        path = folder / name
-        expected = files[name]
-        try:
-            info = path.stat()
-            if not S_ISREG(info.st_mode) or info.st_size == 0 or info.st_size != expected.size:
-                damaged.append(name)
-                continue
-            checksum = expected.lfs_sha256 or expected.blob_id
-            digest = hashlib.new("sha256" if len(checksum) == 64 else "sha1")
-            if expected.lfs_sha256 is None:
-                digest.update(f"blob {info.st_size}\0".encode("ascii"))
-            with path.open("rb") as file:
-                actual = hashlib.file_digest(file, lambda: digest).hexdigest()
-        except FileNotFoundError:
-            missing = True
-            continue
-        if actual != checksum:
-            damaged.append(name)
-    return missing, tuple(damaged)
-
-
-def download_whisper_snapshot(
-    repo_id: str, cache_dir: str | None, report: Callable[[ModelSetupProgress], None] | None,
-    *, revision: str | None = None, damaged: tuple[str, ...] = (),
-) -> Path:
-    from faster_whisper.utils import disabled_tqdm
-    from huggingface_hub import snapshot_download
-    from tqdm import tqdm
-
-    with open(os.devnull, "w") as output:
-        class DownloadProgress(tqdm):
-            def __init__(self, *args, **kwargs):
-                kwargs.update(file=output, miniters=1, leave=False)
-                super().__init__(*args, **kwargs)
-
-            def display(self, msg=None, pos=None):
-                # The Hub also emits file counts and Xet network bytes, whose total
-                # can differ from the model size. Use the aggregate bytes written.
-                if (
-                    report is not None and msg is None and self.unit == "B" and self.total
-                    and self.desc.startswith("Reconstruct")
-                ):
-                    report(ModelSetupProgress(
-                        ModelSetupStage.DOWNLOADING, int(self.n), int(self.total),
-                    ))
-
-        return Path(snapshot_download(
-            repo_id, cache_dir=cache_dir, revision=revision, force_download=bool(damaged),
-            tqdm_class=DownloadProgress if report is not None else disabled_tqdm,
-            allow_patterns=damaged or WHISPER_DOWNLOAD_PATTERNS,
-        ))
-
-
-class FasterWhisperAdapter:
-    """Load, use, and release the model on the desktop's single job worker."""
-
-    display_name = "Faster Whisper"
-
-    def __init__(self, settings: FasterWhisperConfig):
+    def __init__(self, settings: WhisperCppConfig):
         self.settings = settings
         self.model_name = settings.model
-        self.idle_unload_enabled = bool(settings.idle_timeout_seconds)
-        self.model = None
-        self.model_status = ModelStatus.NOT_LOADED
-        self._last_used = 0.0
+        self.model: Path | None = None
+        self.vad: Path | None = None
+        self.executable: Path | None = None
 
-    def prepare(self, report_setup: SetupReporter | None = None) -> None:
-        if self.model is not None:
-            return
+    def _prepare(self, report_setup: SetupReporter | None, cancel: Event) -> None:
+        def report(name: str, received: int, total: int) -> None:
+            if report_setup is not None:
+                report_setup(ModelSetupProgress(ModelSetupStage.DOWNLOADING, received, total, name))
+
         try:
-            from faster_whisper import WhisperModel, download_model
-            from faster_whisper.utils import _MODELS
-            from huggingface_hub.constants import HF_HUB_CACHE
-            from huggingface_hub.errors import HfHubHTTPError, IncompleteSnapshotError, LocalEntryNotFoundError
-            from huggingface_hub.file_download import repo_folder_name
-        except (ImportError, OSError):
-            raise WorkError("Cannot import faster-whisper. Install requirements.txt "
-                            "and check the native runtime libraries.") from None
+            check_cancelled(cancel)
+            self.executable = bundled_executable()
+            if self.model is None or not self.model.is_file():
+                self.model = resolve_model(
+                    self.model_name, self.settings.cache_dir, report, lambda: check_cancelled(cancel),
+                )
+            if self.vad is None or not self.vad.is_file():
+                self.vad = resolve_vad(self.settings.cache_dir, report, lambda: check_cancelled(cancel))
+        except WhisperAssetError as exc:
+            raise WorkError(str(exc)) from None
 
-        cache_dir = str(self.settings.cache_dir) if self.settings.cache_dir is not None else None
-        repo_id = _MODELS.get(self.settings.model, self.settings.model)
-        try:
-            try:
-                folder = Path(download_model(
-                    self.settings.model, cache_dir=cache_dir, local_files_only=True,
-                ))
-            except IncompleteSnapshotError as exc:
-                folder = Path(exc.snapshot_path)
-            except LocalEntryNotFoundError:
-                folder = None
-
-            cache_root = Path(cache_dir or HF_HUB_CACHE).expanduser().resolve()
-            snapshots = cache_root / repo_folder_name(repo_id=repo_id, repo_type="model") / "snapshots"
-            if folder is not None and (
-                folder.parent != snapshots or not re.fullmatch(r"[0-9a-f]{40}", folder.name)
-            ):
-                folder = None
-            if folder is not None and not folder.is_dir():
-                folder.unlink(missing_ok=True)
-                folder = None
-            missing, damaged = check_whisper_snapshot(folder) if folder is not None else (True, ())
-            if missing or damaged:
-                if report_setup is not None:
-                    report_setup(ModelSetupProgress(ModelSetupStage.DOWNLOADING))
-                if missing:
-                    folder = download_whisper_snapshot(repo_id, cache_dir, report_setup)
-                    missing, damaged = check_whisper_snapshot(folder)
-                if damaged:
-                    assert folder is not None
-                    for name in damaged:
-                        path = folder / name
-                        # Let the Hub replace regular files atomically; clear invalid pointers first.
-                        if path.is_symlink():
-                            path.unlink(missing_ok=True)
-                        elif path.is_dir():
-                            path.rmdir()
-                    folder = download_whisper_snapshot(
-                        repo_id, cache_dir, report_setup, revision=folder.name, damaged=damaged,
-                    )
-                    missing, damaged = check_whisper_snapshot(folder)
-                if missing or damaged:
-                    raise WorkError("The Whisper model download is incomplete or could not be verified. "
-                                    "Check internet access, cache space, and [asr].model, then try again.")
-                if report_setup is not None:
-                    report_setup(ModelSetupProgress(ModelSetupStage.LOADING))
-        except (HfHubHTTPError, OSError, ValueError):
-            raise WorkError("Cannot download the Whisper model. Check [asr].model, "
-                            "internet access, and space in the Hugging Face cache.") from None
-
-        device = self.settings.device
-        assert folder is not None
-        try:
-            self.model = WhisperModel(
-                str(folder), device=device, local_files_only=True,
-                compute_type="int8_float16" if device == "cuda" else "int8",
-            )
-        except (OSError, RuntimeError, ValueError):
-            raise WorkError(self.failure_message("load")) from None
-        self._last_used = monotonic()
-        self.model_status = ModelStatus.LOADED
-
-    def unload_if_idle(self) -> None:
-        timeout = self.settings.idle_timeout_seconds
-        if self.model is not None and timeout and monotonic() - self._last_used >= timeout:
-            self.model = None
-            self.model_status = ModelStatus.UNLOADED
+    def prepare(self, report_setup: SetupReporter | None = None, cancel: Event | None = None) -> None:
+        self._prepare(report_setup, cancel if cancel is not None else Event())
 
     def transcribe(self, audio: Path, cancel: Event) -> str:
-        check_cancelled(cancel)
-        self.prepare()
-        check_cancelled(cancel)
-        assert self.model is not None
-        try:
-            segments, _ = self.model.transcribe(
-                str(audio), language=self.settings.language, vad_filter=True,
-            )
-            text = []
-            for segment in segments:
-                check_cancelled(cancel)
-                text.append(segment.text)
-            check_cancelled(cancel)
-            return "".join(text).strip()
-        except (OSError, RuntimeError, ValueError):
-            raise WorkError(self.failure_message("run")) from None
-        finally:
-            self._last_used = monotonic()
-
-    def failure_message(self, operation: str) -> str:
-        if self.settings.device == "cuda":
-            return (f"Cannot {operation} Whisper on the GPU. Check the CUDA libraries and free "
-                    'VRAM, or set [asr].device = "cpu".')
-        return f"Cannot {operation} Whisper. Check the model, language and available memory."
+        self._prepare(None, cancel)
+        assert self.executable is not None and self.model is not None and self.vad is not None
+        return transcribe_subprocess(
+            [str(self.executable), "-m", str(self.model), "-l", self.settings.language,
+             "-f", str(audio.absolute()), "-otxt", "-of", str(audio.parent / "transcript"),
+             "-ng", "--vad", "-vm", str(self.vad)],
+            audio, cancel, cwd=audio.parent, timeout=self.settings.timeout_seconds,
+            engine=self.display_name, advice="Check the model, language and available memory.",
+            transcript_file=Path("transcript.txt"),
+        ).strip()
 
 
 class TinyAsrAdapter:
@@ -411,8 +245,8 @@ class TinyAsrAdapter:
         except AssetError as exc:
             raise WorkError(str(exc)) from None
 
-    def prepare(self, report_setup: SetupReporter | None = None) -> None:
-        self._resolve_assets(report_setup, Event())
+    def prepare(self, report_setup: SetupReporter | None = None, cancel: Event | None = None) -> None:
+        self._resolve_assets(report_setup, cancel if cancel is not None else Event())
 
     def transcribe(self, audio: Path, cancel: Event) -> str:
         helper, model, vad = self._resolve_assets(None, cancel)
@@ -425,8 +259,8 @@ class TinyAsrAdapter:
 
 
 def make_asr_adapter(settings: AsrConfig) -> AsrAdapter:
-    if isinstance(settings, FasterWhisperConfig):
-        return FasterWhisperAdapter(settings)
+    if isinstance(settings, WhisperCppConfig):
+        return WhisperCppAdapter(settings)
     if isinstance(settings, WhisperCliConfig):
         return WhisperCliAdapter(settings)
     if isinstance(settings, TinyAsrConfig):

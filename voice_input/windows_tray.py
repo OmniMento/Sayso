@@ -10,7 +10,6 @@ import win32api
 import win32con as win
 import win32gui as gui
 
-from .adapters import IdleUnloadAsr, ModelStatus
 from .version import version_label
 from .windows_focus import activate_window
 
@@ -18,15 +17,13 @@ from .windows_focus import activate_window
 LOGGER = logging.getLogger(__name__)
 MENU_OPEN = 1
 MENU_QUIT = 2
-MENU_MODEL = 3
 MENU_HISTORY = 4
 TRAY_MESSAGE = win.WM_APP + 1
 
 
 class WindowsTray:
-    def __init__(self, root: tk.Tk, icon: Path, model: IdleUnloadAsr | None, open_history: Callable[[], None]):
+    def __init__(self, root: tk.Tk, icon: Path, open_history: Callable[[], None]):
         self.root = root
-        self.model = model
         self.open_history = open_history
         self.window = 0
         self.icon = 0
@@ -74,7 +71,7 @@ class WindowsTray:
         # A native window procedure may run while Tk is dispatching Windows messages.
         # Process its requests from the normal Tk event callback.
         command, self.command = self.command, 0
-        if command in (MENU_OPEN, MENU_MODEL):
+        if command == MENU_OPEN:
             self.root.deiconify()
             self.root.lift()
             activate_window(self.root.winfo_id())
@@ -95,16 +92,6 @@ class WindowsTray:
         try:
             gui.AppendMenu(menu, win.MF_STRING, MENU_OPEN, f"Open Sayso — {version_label()}")
             gui.AppendMenu(menu, win.MF_STRING, MENU_HISTORY, "History")
-            if self.model is not None:
-                status = self.model.model_status
-                description = {
-                    ModelStatus.NOT_LOADED: "not loaded",
-                    ModelStatus.LOADED: "loaded",
-                    ModelStatus.UNLOADED: "unloaded to free memory",
-                }[status]
-                label = f"{self.model.display_name}: {self.model.model_name} ({description})"
-                flags = win.MF_STRING if status is ModelStatus.LOADED else win.MF_GRAYED
-                gui.AppendMenu(menu, flags, MENU_MODEL, label)
             gui.AppendMenu(menu, win.MF_SEPARATOR, 0, "")
             gui.AppendMenu(menu, win.MF_STRING, MENU_QUIT, "Quit Sayso")
 

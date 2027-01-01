@@ -4,16 +4,19 @@ from concurrent.futures import Future
 from functools import partial
 import logging
 from math import sqrt
+import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sqlite3
+import subprocess
 import sys
 from threading import Event, Thread
 import tkinter as tk
+from tkinter import messagebox
 from typing import Callable, TypeVar
 
 from .adapters import (
-    IdleUnloadAsr, ModelSetupProgress, ModelSetupStage, OpenAICleanup, PreparableAsr, WorkError,
+    ModelSetupProgress, ModelSetupStage, OpenAICleanup, PreparableAsr, WorkError,
     make_asr_adapter, record_wav,
 )
 from .config import Config, Hotkeys, Shortcut, save_auto_update
@@ -450,10 +453,11 @@ def shortcut_text(shortcut: Shortcut) -> str:
 
 class DesktopView:
     def __init__(
-        self, root: tk.Tk, pipeline: Pipeline, history: TranscriptHistory,
-        setup_display: tuple[str, str] | None = None,
+        self, root: tk.Tk, pipeline: Pipeline | None, history: TranscriptHistory, *,
+        config_path: Path, setup_display: tuple[str, str] | None = None,
     ):
         self.root = root
+        self.config_path = config_path
         self.setup_display = setup_display
         self.history = history
         self.history_window: HistoryWindow | None = None
@@ -475,23 +479,43 @@ class DesktopView:
         controls.pack(fill="x", padx=24, pady=(8, 12))
         self.toggle_button = CanvasButton(controls, "Record", self._toggle, width=150, primary=True)
         self.toggle_button.canvas.pack(side="left")
-        self.abort_button = CanvasButton(controls, "Abort", self._abort)
+        self.abort_button = CanvasButton(controls, "Abort", self._abort, width=86)
         self.abort_button.canvas.pack(side="left", padx=(8, 0))
-        CanvasButton(controls, "History", self.open_history).canvas.pack(side="right")
+        CanvasButton(controls, "History", self.open_history, width=88).canvas.pack(side="right")
+        CanvasButton(controls, "Open config", self.open_config, width=116).canvas.pack(side="right", padx=(0, 8))
 
         self.shortcuts = surface(root, height=64)
         self.shortcuts.pack(fill="x", padx=24, pady=(0, 6))
         self.shortcuts.create_line(0, 1, 484, 1, fill=BORDER)
-        label(self.shortcuts, 0, 12, "GLOBAL SHORTCUTS", size=10, color=LAVENDER, bold=True)
+        section = "GLOBAL SHORTCUTS" if pipeline is not None else "CONFIGURATION"
+        label(self.shortcuts, 0, 12, section, size=10, color=LAVENDER, bold=True)
         self.hotkeys = label(self.shortcuts, 0, 31, "", color=MUTED, size=12, width=484)
 
-        self.controller = Controller(self, pipeline)
+        self.controller = Controller(self, pipeline) if pipeline is not None else None
 
     def _toggle(self):
-        self.controller.toggle()
+        if self.controller is not None:
+            self.controller.toggle()
 
     def _abort(self):
-        self.controller.abort()
+        if self.controller is not None:
+            self.controller.abort()
+
+    def open_config(self) -> None:
+        path = self.config_path
+        try:
+            if sys.platform == "win32":
+                editor = Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe"
+                subprocess.Popen([str(editor), str(path)], creationflags=subprocess.CREATE_NO_WINDOW)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-t", str(path)])
+            elif path.suffix.lower() == ".toml" and path.is_file():
+                subprocess.Popen(["xdg-open", str(path)])
+            else:
+                raise OSError("No editor for this path")
+        except (OSError, KeyError):
+            messagebox.showerror("Sayso", f"Could not open the config file. Open it in a text editor:\n\n{path}",
+                                 parent=self.root)
 
     def open_history(self) -> None:
         if self.history_window is None:
@@ -523,12 +547,13 @@ class DesktopView:
         if state in (State.TRANSCRIBING, State.CLEANING):
             if self.dictation is None:
                 self.dictation = DictationWindow(self.root)
-                self.dictation.show_progress(message, self.controller.abort)
+                self.dictation.show_progress(message, self._abort)
             else:
                 self.dictation.update_progress(message)
         elif state is State.IDLE:
             self.close_review()
         title, accent = {
+            State.CONFIG_ERROR: ("CONFIG ERROR", AMBER),
             State.IDLE: ("READY" if message == "Ready." else "STANDBY", MINT if message == "Ready." else LAVENDER),
             State.LOADING: ("MODEL SETUP", LAVENDER),
             State.RECORDING: ("LIVE", MINT),
@@ -551,7 +576,7 @@ class DesktopView:
             enabled=state in (State.IDLE, State.RECORDING),
         )
         self.abort_button.configure(
-            enabled=state in (State.RECORDING, State.TRANSCRIBING, State.CLEANING),
+            enabled=state in (State.LOADING, State.RECORDING, State.TRANSCRIBING, State.CLEANING),
         )
 
     def model_setup(self, progress: ModelSetupProgress) -> None:
@@ -562,6 +587,7 @@ class DesktopView:
         self.setup.update(progress)
 
     def open_review(self, text: str, *, cleanup_failed: bool = False) -> None:
+        assert self.controller is not None
         if self.dictation is None:
             self.dictation = DictationWindow(self.root)
         self.dictation.show_review(text, self.controller.dismiss, cleanup_failed=cleanup_failed)
@@ -581,19 +607,7 @@ class DesktopView:
             self.dictation = None
 
 
-def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
-    installed = None
-    if update_config is not None:
-        update_folder = user_config_path().parent / "updates"
-        installed = windows_updates.installed_version(update_folder)
-        if installed is not None and windows_updates.apply_staged(
-            update_folder, installed, automatic=config.auto_update,
-        ):
-            return
-
-    adapter = make_asr_adapter(config.asr)
-    preparable = adapter if isinstance(adapter, PreparableAsr) else None
-    idle_model = adapter if isinstance(adapter, IdleUnloadAsr) else None
+def create_main_window() -> tk.Tk:
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -607,6 +621,35 @@ def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
     else:
         logo = tk.PhotoImage(file=str(ASSETS / "sayso.png"))
         root.iconphoto(True, logo.subsample(8))
+    return root
+
+
+def show_config_error(config_path: Path, error: str) -> None:
+    root = create_main_window()
+    try:
+        view = DesktopView(root, None, TranscriptHistory(history_path()), config_path=config_path)
+        view.status(State.CONFIG_ERROR, error)
+        view.set_shortcuts("Edit the config, then quit and restart Sayso.")
+        root.protocol("WM_DELETE_WINDOW", root.quit)
+        root.deiconify()
+        root.mainloop()
+    finally:
+        root.destroy()
+
+
+def run_desktop(config: Config, *, config_path: Path, update_config: Path | None = None) -> None:
+    installed = None
+    if update_config is not None:
+        update_folder = user_config_path().parent / "updates"
+        installed = windows_updates.installed_version(update_folder)
+        if installed is not None and windows_updates.apply_staged(
+            update_folder, installed, automatic=config.auto_update,
+        ):
+            return
+
+    adapter = make_asr_adapter(config.asr)
+    preparable = adapter if isinstance(adapter, PreparableAsr) else None
+    root = create_main_window()
     events: EventQueue = SimpleQueue()
     pipeline = Pipeline(
         partial(record_wav, config.audio),
@@ -615,15 +658,17 @@ def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
         events,
     )
     view = DesktopView(
-        root, pipeline, TranscriptHistory(history_path()),
+        root, pipeline, TranscriptHistory(history_path()), config_path=config_path,
         setup_display=(preparable.display_name, preparable.model_name) if preparable is not None else None,
     )
+    controller = view.controller
+    assert controller is not None
     updates = (
         UpdateControls(root, update_config, update_folder, installed, config.auto_update)
         if update_config is not None and installed is not None else None
     )
     if preparable is not None:
-        view.controller.prepare(preparable)
+        controller.prepare(preparable)
 
     listener = None
     if not config.hotkeys.enabled:
@@ -637,8 +682,7 @@ def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
         except Exception:
             hotkey_status = "Global shortcuts unavailable. Use the buttons."
     view.set_shortcuts(hotkey_status, config.hotkeys if listener is not None else None)
-    if listener is None:
-        root.deiconify()
+    root.deiconify()
 
     tray = None
 
@@ -663,37 +707,30 @@ def run_desktop(config: Config, *, update_config: Path | None = None) -> None:
                 event = events.get_nowait()
             except Empty:
                 break
-            view.controller.handle(event)
-            if isinstance(event, Prepared) and event.error:
+            show_setup_error = (
+                isinstance(event, Prepared) and event.error and controller.preparation is not None
+                and event.job_id == controller.preparation.id
+            )
+            controller.handle(event)
+            if show_setup_error:
                 root.deiconify()
-        if updates is not None and updates.poll(view.controller.state is State.IDLE):
+        if updates is not None and updates.poll(controller.state is State.IDLE):
             root.quit()
             return
         root.after(20, drain)
 
-    idle_check: Future[None] | None = None
-
-    def check_model_idle(model: IdleUnloadAsr) -> None:
-        nonlocal idle_check
-        if idle_check is None or idle_check.done():
-            # Keep eviction on the job worker and don't queue more checks while it is busy.
-            idle_check = view.controller.executor.submit(model.unload_if_idle)
-        root.after(1000, check_model_idle, model)
-
     try:
         if sys.platform == "win32":
             try:
-                tray = WindowsTray(root, ASSETS / "sayso.ico", idle_model, view.open_history)
+                tray = WindowsTray(root, ASSETS / "sayso.ico", view.open_history)
             except (OSError, pywintypes.error):
                 logging.getLogger(__name__).warning("Could not start the Sayso tray.", exc_info=True)
                 root.deiconify()
-        if idle_model is not None and idle_model.idle_unload_enabled:
-            root.after(1000, check_model_idle, idle_model)
         root.after(20, drain)
         root.mainloop()
     finally:
         try:
-            view.controller.shutdown()
+            controller.shutdown()
         finally:
             try:
                 if listener is not None and listener.is_alive():

@@ -19,6 +19,7 @@ from .config import ConfigError
 
 
 class State(Enum):
+    CONFIG_ERROR = auto()
     LOADING = auto()
     IDLE = auto()
     RECORDING = auto()
@@ -70,10 +71,17 @@ class Finished:
 
 @dataclass(frozen=True)
 class Prepared:
+    job_id: UUID
     error: str | None = None
 
 
-EventQueue = SimpleQueue[Progress | Finished | Prepared | Hotkey | ModelSetupProgress]
+@dataclass(frozen=True)
+class SetupProgress:
+    job_id: UUID
+    progress: ModelSetupProgress
+
+
+EventQueue = SimpleQueue[Progress | Finished | Prepared | Hotkey | SetupProgress]
 
 
 class Pipeline:
@@ -131,6 +139,8 @@ class Controller:
         self.state = State.IDLE
         self.job: Job | None = None
         self.future: Future[None] | None = None
+        self.preparable: PreparableAsr | None = None
+        self.preparation: Job | None = None
         self._set_state(State.IDLE, "Ready.")
 
     def _set_state(self, state: State, message: str) -> None:
@@ -138,29 +148,43 @@ class Controller:
         self.view.status(state, message)
 
     def prepare(self, adapter: PreparableAsr) -> None:
-        self._set_state(State.LOADING, f"Preparing {adapter.display_name}…")
-        self.executor.submit(self._prepare_adapter, adapter)
+        self.preparable = adapter
 
-    def _prepare_adapter(self, adapter: PreparableAsr) -> None:
+    def _start_preparation(self, adapter: PreparableAsr) -> None:
+        self.preparation = Job()
+        self._set_state(State.LOADING, f"Preparing {adapter.display_name}…")
+        self.future = self.executor.submit(self._prepare_adapter, adapter, self.preparation)
+
+    def _prepare_adapter(self, adapter: PreparableAsr, job: Job) -> None:
         try:
-            adapter.prepare(self.pipeline.events.put)
+            adapter.prepare(lambda progress: self.pipeline.events.put(SetupProgress(job.id, progress)), job.cancel)
+            check_cancelled(job.cancel)
+        except Cancelled:
+            return
         except WorkError as exc:
-            self.pipeline.events.put(Prepared(error=str(exc)))
+            self.pipeline.events.put(Prepared(job.id, error=str(exc)))
         except Exception as exc:
             self.pipeline.events.put(Prepared(
+                job.id,
                 error=f"Could not prepare {adapter.display_name} ({type(exc).__name__}).",
             ))
         else:
-            self.pipeline.events.put(Prepared())
+            self.pipeline.events.put(Prepared(job.id))
 
     def toggle(self) -> None:
         if self.state is State.IDLE:
-            self.job = Job()
-            self._set_state(State.RECORDING, "Recording…")
-            self.future = self.executor.submit(self.pipeline.run, self.job)
+            if self.preparable is not None:
+                self._start_preparation(self.preparable)
+            else:
+                self._start_recording()
         elif self.state is State.RECORDING:
             self.job.stop.set()
             self._set_state(State.TRANSCRIBING, PROCESSING_MESSAGES[State.TRANSCRIBING])
+
+    def _start_recording(self) -> None:
+        self.job = Job()
+        self._set_state(State.RECORDING, "Recording…")
+        self.future = self.executor.submit(self.pipeline.run, self.job)
 
     def _cancel_job(self) -> None:
         if self.job is not None:
@@ -170,7 +194,14 @@ class Controller:
             self.job = self.future = None
 
     def abort(self) -> None:
-        if self.job is not None:
+        if self.preparation is not None:
+            self.preparation.cancel.set()
+            self.preparation = None
+            if self.future is not None:
+                self.future.cancel()
+                self.future = None
+            self._set_state(State.IDLE, "Aborted.")
+        elif self.job is not None:
             self._cancel_job()
             self._set_state(State.IDLE, "Aborted.")
 
@@ -179,13 +210,19 @@ class Controller:
             self.view.close_review()
             self._set_state(State.IDLE, "Ready.")
 
-    def handle(self, event: Progress | Finished | Prepared | Hotkey | ModelSetupProgress) -> None:
-        if isinstance(event, ModelSetupProgress):
-            if self.state is State.LOADING:
-                self.view.model_setup(event)
+    def handle(self, event: Progress | Finished | Prepared | Hotkey | SetupProgress) -> None:
+        if isinstance(event, SetupProgress):
+            if self.preparation is not None and event.job_id == self.preparation.id:
+                self.view.model_setup(event.progress)
             return
         if isinstance(event, Prepared):
-            self._set_state(State.IDLE, event.error or "Ready.")
+            if self.preparation is not None and event.job_id == self.preparation.id:
+                self.preparation = None
+                self.future = None
+                if event.error:
+                    self._set_state(State.IDLE, event.error)
+                else:
+                    self._start_recording()
             return
         if isinstance(event, Hotkey):
             if event is Hotkey.ABORT:
@@ -213,5 +250,7 @@ class Controller:
             self.view.open_review(event.text, cleanup_failed=event.cleanup_failed)
 
     def shutdown(self) -> None:
+        if self.preparation is not None:
+            self.preparation.cancel.set()
         self._cancel_job()
         self.executor.shutdown(wait=True, cancel_futures=True)

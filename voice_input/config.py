@@ -1,6 +1,6 @@
 """Read and validate the TOML settings before starting the application."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import ip_address
 import os
 from pathlib import Path
@@ -57,12 +57,11 @@ class WhisperCliConfig:
 
 
 @dataclass(frozen=True)
-class FasterWhisperConfig:
+class WhisperCppConfig:
     model: str
-    device: str
-    language: str | None
+    language: str
     cache_dir: Path | None = None
-    idle_timeout_seconds: float = 600
+    timeout_seconds: float = 180
 
 
 @dataclass(frozen=True)
@@ -72,7 +71,7 @@ class TinyAsrConfig:
     timeout_seconds: float
 
 
-AsrConfig = FasterWhisperConfig | WhisperCliConfig | TinyAsrConfig
+AsrConfig = WhisperCppConfig | WhisperCliConfig | TinyAsrConfig
 TINYASR_LANGUAGES = {"en-ru-uk": ("en", "ru", "uk")}
 
 
@@ -87,12 +86,15 @@ class Cleanup:
     temperature: float
     system_prompt: str
     user_prefix: str
+    auth_key: str | None = field(default=None, repr=False)
 
     def auth_headers(self) -> dict[str, str]:
         if self.auth_mode == "none":
             return {}
-        token = os.environ.get(self.auth_env, "")
+        token = self.auth_key or os.environ.get(self.auth_env, "")
         if not token or not all(33 <= ord(char) <= 126 for char in token):
+            if self.auth_key:
+                raise ConfigError("[cleanup].auth_key must be a valid API credential.")
             raise ConfigError(f"Set {self.auth_env} to a valid API credential.")
         if self.auth_mode == "bearer":
             return {"Authorization": f"Bearer {token}"}
@@ -136,8 +138,10 @@ class Section:
         return value
 
     def check_keys(self) -> None:
-        if self.values.keys() - self.used:
-            raise ConfigError(f"Unknown setting(s) in [{self.name}]. Check spelling.")
+        unknown = self.values.keys() - self.used
+        if unknown:
+            keys = ", ".join(sorted(unknown))
+            raise ConfigError(f"Unknown setting(s) in [{self.name}]: {keys}.")
 
 
 def cleanup_endpoint(value: str, allow_remote: bool) -> httpx.URL:
@@ -163,28 +167,42 @@ def cleanup_endpoint(value: str, allow_remote: bool) -> httpx.URL:
 
 
 def load_asr(section: Section, base: Path) -> AsrConfig:
-    default = "whisper_cli" if "argv" in section.values else "faster_whisper"
-    provider = section.choice("provider", default, "faster_whisper", "whisper_cli", "tinyasr")
+    from .whisper_assets import MODELS
+
+    default = (
+        "whisper_cli" if "argv" in section.values else
+        "faster_whisper" if {"device", "idle_timeout_seconds"} & section.values.keys() else
+        "whisper_cpp"
+    )
+    provider = section.choice("provider", default, "whisper_cpp", "whisper_cli", "tinyasr", "faster_whisper")
     if provider == "tinyasr":
         model = section.choice("model", None, *TINYASR_LANGUAGES)
         language = section.choice("language", None, *TINYASR_LANGUAGES[model])
         return TinyAsrConfig(model, language, section.number("timeout_seconds", 180, 0.1, 3600))
 
-    if provider == "faster_whisper":
-        model = section.get("model", (str,), "large-v3-turbo")
-        if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", model, flags=re.ASCII):
-            raise ConfigError("[asr].model must be a faster-whisper model name or Hub repository ID.")
+    selected_model = section.values.get("model")
+    if isinstance(selected_model, str) and selected_model in TINYASR_LANGUAGES:
+        raise ConfigError(f"[asr].model = {selected_model!r} is a TinyASR pack. "
+                          f"Choose provider = 'tinyasr' or use a model compatible with {provider!r}.")
+
+    if provider in ("whisper_cpp", "faster_whisper"):
+        model = section.choice("model", "large-v3-turbo", *MODELS)
         language = section.get("language", (str,), "auto")
         if language != "auto" and not re.fullmatch(r"[a-z]{2,3}", language):
             raise ConfigError("[asr].language must be 'auto' or a Whisper language code.")
         cache_dir = section.get("cache_dir", (str, type(None)))
         if cache_dir is not None and not cache_dir.strip():
             raise ConfigError("[asr].cache_dir must be a directory path.")
-        return FasterWhisperConfig(
-            model, section.choice("device", "cpu", "cpu", "cuda"),
-            None if language == "auto" else language,
-            base / cache_dir if cache_dir is not None else None,
-            section.number("idle_timeout_seconds", 600, 0, 86400),
+        if provider == "faster_whisper":
+            # Accept compatible old configs without rewriting the user's file.
+            if section.choice("device", "cpu", "cpu", "cuda") != "cpu":
+                raise ConfigError("The bundled whisper.cpp build is CPU-only. Set [asr].device "
+                                  "to 'cpu', or switch to 'whisper_cpp' and remove device and "
+                                  "idle_timeout_seconds.")
+            section.number("idle_timeout_seconds", 600, 0, 86400)
+        return WhisperCppConfig(
+            model, language, base / cache_dir if cache_dir is not None else None,
+            section.number("timeout_seconds", 180, 0.1, 3600),
         )
 
     argv = section.get("argv", (list,))
@@ -258,8 +276,9 @@ def load_config(path: Path) -> Config:
         raise ConfigError("Enabled cleanup requires a model name and a nonempty system prompt.")
     auth = text.choice("auth_mode", "none", "none", "bearer", "api-key")
     auth_env = text.get("auth_env", (str,), "")
-    if auth != "none" and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", auth_env):
-        raise ConfigError("[cleanup].auth_env must name an environment variable.")
+    auth_key = text.get("auth_key", (str, type(None)))
+    if auth != "none" and not auth_key and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", auth_env):
+        raise ConfigError("Set [cleanup].auth_env to an environment variable name or set auth_key.")
     cleanup = Cleanup(
         enabled, model,
         cleanup_endpoint(
@@ -268,6 +287,7 @@ def load_config(path: Path) -> Config:
         ),
         auth, auth_env, text.number("timeout_seconds", 30, 0.1, 3600),
         text.number("temperature", 0, 0, 2), prompt, text.get("user_prefix", (str,), ""),
+        auth_key=auth_key,
     )
     if enabled:
         cleanup.auth_headers()

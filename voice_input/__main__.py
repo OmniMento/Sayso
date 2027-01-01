@@ -15,31 +15,36 @@ def windows_message(message: str, icon: int) -> None:
     ctypes.windll.user32.MessageBoxW(None, message, "Sayso", icon)
 
 
-def launch_desktop(config_path: Path | None, *, portable: bool) -> None:
+def launch_desktop(config_path: Path | None, *, portable: bool) -> bool:
     from .desktop_instance import desktop_instance
 
     with desktop_instance() as acquired:
         if not acquired:
-            return
+            return True
         default_config = Path("config.toml")
         if portable:
             from .windows_portable import create_default_config, register_autostart, user_config_path
 
             default_config = user_config_path()
             create_default_config(default_config)
-        settings_path = config_path if config_path is not None else default_config
-        config = load_config(settings_path)
+        settings_path = (config_path if config_path is not None else default_config).absolute()
         try:
-            from .desktop import run_desktop
+            from .desktop import run_desktop, show_config_error
         except ImportError:
             raise WorkError("Tkinter is unavailable. Install Python with Tk support.") from None
+        try:
+            config = load_config(settings_path)
+        except ConfigError as exc:
+            show_config_error(settings_path, str(exc))
+            return False
 
         if portable:
             try:
                 register_autostart()
             except OSError as exc:
                 windows_message(f"Could not register Sayso to start at sign-in.\n\n{exc}", 0x30)
-        run_desktop(config, update_config=settings_path if portable else None)
+        run_desktop(config, config_path=settings_path, update_config=settings_path if portable else None)
+        return True
 
 
 def main() -> int:
@@ -56,8 +61,8 @@ def main() -> int:
             if config.cleanup.enabled:
                 transcript = asyncio.run(OpenAICleanup(config.cleanup).clean(transcript))
             sys.stdout.buffer.write(transcript.encode("utf-8"))
-        else:
-            launch_desktop(args.config, portable=portable_desktop)
+        elif not launch_desktop(args.config, portable=portable_desktop):
+            return 1
     except (ConfigError, WorkError) as exc:
         if portable_desktop:
             windows_message(str(exc), 0x10)

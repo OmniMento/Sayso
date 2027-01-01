@@ -1,3 +1,5 @@
+# Speech-to-text providers: whisper_cpp, whisper_cli, tinyasr.
+# See config.example.toml for alternate [asr] blocks and their settings.
 [asr]
 provider = "tinyasr"
 model = "en-ru-uk"
@@ -6,3 +8,7 @@ timeout_seconds = 180
 
 [cleanup]
 enabled = false
+# For bearer or api-key, a nonempty auth_key takes precedence over auth_env.
+# auth_mode = "bearer"
+# auth_env = "CLEANUP_API_KEY" # Name of the environment variable containing the key.
+# auth_key = "your-api-key" # Stored in plain text; keep this config private.

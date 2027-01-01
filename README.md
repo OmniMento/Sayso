@@ -22,8 +22,7 @@ The [Sayso assets](assets/) include the logo as SVG and PNG, a
 ## Development install
 
 From this folder, use Python 3.14 with Tkinter. GitHub Actions uses the same
-version from `.python-version`. Python 3.15 needs a Windows wheel for
-ONNX Runtime, which `faster-whisper` requires. On Debian/Ubuntu,
+version from `.python-version`. On Debian/Ubuntu,
 install `python3-tk`, `python3-venv`, and `libportaudio2` with your package
 manager. On macOS, the python.org distribution includes Tk; on Windows, keep
 the Python installer's Tcl/Tk option enabled. The `sounddevice` wheels
@@ -60,6 +59,10 @@ configure a cleanup server. Start the app:
 
 The default config path is `config.toml` in the launch directory. For the
 multilingual preset, copy `config.qwen.example.toml` to `config.toml` instead.
+For source development on Windows, run
+`.\.venv\Scripts\python.exe .\tools\prepare-whisper.py` once to obtain the
+pinned executable. On macOS or Linux, configure the existing `whisper_cli`
+provider with your own executable.
 
 ### Local Windows executable build
 
@@ -79,6 +82,9 @@ backend, then restart Sayso. Replacing the executable does not replace the
 config. To keep settings from an older build, copy your existing `config.toml`
 to this location before first launch, or pass `--config` to use it for a
 specific launch. Automatic sign-in launches use the per-user config.
+Use **Open config** in the main window to edit the config for the current
+launch. If the settings are invalid, Sayso opens the main window with the
+error and keeps recording disabled. Restart Sayso after saving your edits.
 
 The first launch registers **Sayso** under **Task Manager → Startup apps**
 for the current user, without admin rights. Use that page to disable or
@@ -86,7 +92,7 @@ re-enable it. If you move the portable folder, launch Sayso once in the new
 location to update its automatic entry. Look for **Sayso** in the Windows
 notification area (check the **^** hidden-icons menu). Click it to open Sayso.
 Closing the main window sends Sayso back to the background. Right-click the icon
-to see the Faster Whisper model status or choose **Quit Sayso** to exit. The app also appears under
+and choose **Quit Sayso** to exit. The app also appears under
 **Processes → Sayso** (check **Background processes** when its window is hidden)
 and **Details → Sayso.exe**. The raw build above isn't managed by the updater.
 
@@ -197,35 +203,35 @@ Settings and model weights stay in
 
 ## Speech recognition and microphone
 
-Sayso defaults to [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
-directly from Python. On launch the app loads the selected model on a background
-worker, downloading it to the Hugging Face cache if needed. Recording
-shortcuts become active once loading finishes. If the model needs to be
-downloaded, a setup window shows the download size and progress, then closes
-when setup finishes. By default the worker unloads the model after 10 minutes
-without transcribing to free memory. The next recording starts normally, but its
-transcription takes longer while the model loads from disk. The cached model
-works offline after the initial download, which may take several minutes.
+Sayso defaults to bundled [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+on Windows x64. The app opens immediately, without model weights. The first
+recording request downloads the selected model and a small Silero voice-activity
+model with progress, and starts recording
+automatically when setup finishes. The verified cache works offline afterwards.
+Each transcription runs a separate CPU-only process and releases its model memory
+when it exits.
 
 ```toml
 [asr]
-provider = "faster_whisper"
-# model = "large-v3-turbo" # Default if omitted.
-device = "cpu"
+provider = "whisper_cpp"
+model = "large-v3-turbo"
 language = "auto"
-idle_timeout_seconds = 600 # 0 keeps the model loaded.
+timeout_seconds = 180
 ```
 
 `language = "auto"` detects the spoken language; set a language code such
-as `"en"` to fix it. Set `device = "cuda"` to use an NVIDIA GPU with the
-[CUDA libraries required by CTranslate2](https://opennmt.net/CTranslate2/installation.html).
-CPU mode does not require those libraries. The model is cached under the
-Hugging Face Hub cache (`HF_HUB_CACHE`, default `~/.cache/huggingface/hub`).
-Set `[asr].cache_dir = "models"` to store the cache next to your config
-instead. Relative paths are resolved from the config file's directory.
-This caches the model weights, not the recordings.
-Set `[asr].idle_timeout_seconds` to change how long Whisper stays in memory
-(0–86400 seconds). The Windows tray greys out the model after it unloads.
+as `"en"` to fix it. The pinned model choices are `tiny`, `tiny.en`, `base`,
+`base.en`, `small`, `small.en`, `medium`, `large-v3`, `large-v3-turbo`, and
+`large-v3-turbo-q5_0`. The default is about 1.62 GB; the quantized turbo model
+is about 574 MB. Cache defaults to `%LOCALAPPDATA%\Sayso\cache\whisper`;
+set `cache_dir = "models"` to store it beside the config instead. Model files
+are verified by size and SHA-256 when first used by the app. Recordings are
+not cached.
+
+Older CPU `faster_whisper` configurations using one of these model names still
+work without editing, but download new whisper.cpp weights; old weights are not
+compatible. CUDA configurations and custom Hub repositories require editing
+the config. GPU acceleration is not included in this Windows build.
 
 The app removes the temporary WAV and any job output on completion, abort,
 and orderly shutdown. A crash or forced termination can leave temporary job
@@ -259,17 +265,20 @@ Install the executable and model yourself; Sayso does not download them.
 
 ### TinyASR experiment (Windows x64)
 
-**Public auto-download is pending:** there is no published Sayso TinyASR helper.
-Build it locally and explicitly opt into a trusted local manifest. Select
+The Windows app bundles the TinyASR helper, but not the model or VAD. The
+helper contains the TinyASR Rust library and Sayso's WAV-reading, model/VAD
+loading, and transcription wrapper; it runs as a separate process. Select
 `tinyasr` with [the example config](config.tinyasr.example.toml). `en-ru-uk`
 requires one language (`en`, `ru`, or `uk`); `auto` is not supported. Sayso
-fetches only the helper, that pack, and Silero VAD. It verifies their size
+uses the bundled helper and downloads only that pack and Silero VAD on the
+first recording request. It verifies their size
 and SHA-256 before publishing them to
 `%LOCALAPPDATA%\Sayso\cache\tinyasr\v1` and checks cached bytes before each job.
-After setup, the same manifest and verified cache work offline. Each
-dictation runs a separate helper process.
+After setup, the verified cache works offline. Each
+dictation runs a separate helper process. The Windows bundle includes license
+files for TinyASR and the helper's Rust dependencies.
 
-From the repository root in PowerShell, with the development Python
+For source development, build the helper from the repository root in PowerShell, with the development Python
 environment above, Rust stable (MSVC x64), and Visual Studio C++ Build
 Tools with a Windows SDK. The first Cargo fetch of the pinned upstream
 Git repository can be large because upstream tracks model files there:
@@ -306,13 +315,10 @@ $wav = "C:\path\to\sample.wav"
 & $python -m voice_input --config $config
 ```
 
-You can instead launch Sayso directly and let its background setup
-download the pinned files. The helper also accepts raw `.tzf` and `.onnx`
-files when invoked directly. Neither the executable nor weights are
-included in the Sayso app bundle. To enable public setup, publish a
-Windows x64 helper built from the locked sources, then add its immutable
-HTTPS URL, byte size, and SHA-256 under `helpers.windows-x86_64` in
-[`voice_input/tinyasr_manifest.py`](voice_input/tinyasr_manifest.py).
+You can instead launch Sayso directly and let setup download the pinned files
+when you first request a recording. The helper also accepts raw `.tzf` and
+`.onnx` files when invoked directly. `build-windows.ps1` bundles the release
+helper and builds it from the locked dependencies; model weights are not bundled.
 
 ### Microphone
 
@@ -331,8 +337,7 @@ processes the captured audio.
 2. Set `[cleanup].enabled = true` and use the model ID reported by
    `curl http://127.0.0.1:1234/v1/models` (`curl.exe` in PowerShell). If
    LM Studio requires a token, set `auth_mode = "bearer"` and
-   `auth_env = "LM_STUDIO_API_TOKEN"` and provide that variable in the
-   environment that launches the app.
+    choose a credential source as described below.
 3. Choose the preset:
    - [`config.example.toml`](config.example.toml) uses [S1-mini by
      Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF),
@@ -373,8 +378,8 @@ the server may continue inference.
 For Azure OpenAI's **deployment-scoped** Chat Completions API, replace your
 `[cleanup]` table with the following example. Use the resource name in the
 host, the deployment name in the path (and in `model`), and a supported API
-version in the `api-version` query parameter. Set `AZURE_OPENAI_API_KEY` in
-your shell or process environment before launch. No Azure SDK is required.
+version in the `api-version` query parameter. The example uses
+`AZURE_OPENAI_API_KEY` from the environment. No Azure SDK is required.
 
 ```toml
 [cleanup]
@@ -392,7 +397,10 @@ system_prompt = "Clean up the dictated text. Preserve its language and meaning. 
 
 Use `none` for a server without authentication, `bearer` for an
 `Authorization: Bearer` header, or `api-key` for an `api-key` header.
-Keep credential values in environment variables.
+For either authenticated mode, set `auth_env` to the name of an environment
+variable containing the key, or set `auth_key` to the key directly. If both are
+set, a nonempty `auth_key` takes precedence. A direct key is stored in plain
+text; keep that config private.
 
 ## Shortcuts and desktop behavior
 

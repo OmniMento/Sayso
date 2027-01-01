@@ -14,8 +14,10 @@ ASR = '[asr]\nargv = ["whisper", "{audio}"]\n'
 
 
 @pytest.mark.parametrize(("section", "adapter_type"), [
-    ("", adapters.FasterWhisperAdapter),
-    ('[asr]\nprovider = "faster_whisper"\n', adapters.FasterWhisperAdapter),
+    ("", adapters.WhisperCppAdapter),
+    ('[asr]\nprovider = "whisper_cpp"\n', adapters.WhisperCppAdapter),
+    ('[asr]\nprovider = "faster_whisper"\n', adapters.WhisperCppAdapter),
+    ('[asr]\ndevice = "cpu"\nidle_timeout_seconds = 600\n', adapters.WhisperCppAdapter),
     (ASR, adapters.WhisperCliAdapter),
     (ASR + 'provider = "whisper_cli"\n', adapters.WhisperCliAdapter),
     ('[asr]\nprovider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "uk"\n', adapters.TinyAsrAdapter),
@@ -33,7 +35,9 @@ def test_provider_selection_is_lazy(tmp_path, monkeypatch, section, adapter_type
 
 @pytest.mark.parametrize(("section", "error"), [
     ('provider = "unknown"\n', "provider"),
-    ('provider = "faster_whisper"\nargv = ["whisper", "{audio}"]\n', "Unknown setting"),
+    ('provider = "whisper_cpp"\nargv = ["whisper", "{audio}"]\n', "Unknown setting"),
+    ('provider = "whisper_cpp"\nmodel = "../model"\n', "model"),
+    ('provider = "faster_whisper"\ndevice = "cuda"\n', "CPU-only"),
     ('provider = "whisper_cli"\nargv = ["whisper", "{audio}"]\nlanguage = "en"\n', "Unknown setting"),
     ('provider = "tinyasr"\nmodel = "en-ru-uk"\n', "language"),
     ('provider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "auto"\n', "language"),
@@ -81,6 +85,54 @@ def test_opt_in_and_ipv6_loopback():
     assert cleanup_endpoint(url, True).query == b"api-version=2024-10-21"
 
 
+@pytest.mark.parametrize(("mode", "header", "prefix"), [
+    ("bearer", "Authorization", "Bearer "),
+    ("api-key", "api-key", ""),
+])
+def test_cleanup_config_accepts_direct_credentials(tmp_path, mode, header, prefix):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[cleanup]\nmodel = "test"\nsystem_prompt = "Test"\nauth_mode = "{mode}"\n'
+        'auth_key = "test-placeholder"\n',
+        encoding="utf-8",
+    )
+    config = load_config(path)
+    assert config.cleanup.auth_headers() == {header: f"{prefix}test-placeholder"}
+    assert "test-placeholder" not in repr(config)
+
+
+@pytest.mark.parametrize(("auth_env", "auth_key", "expected"), [
+    ("TEST_API_KEY", "direct-placeholder", "direct-placeholder"),
+    ("", "direct-placeholder", "direct-placeholder"),
+    ("TEST_API_KEY", "", "env-placeholder"),
+])
+def test_cleanup_config_credential_precedence(tmp_path, monkeypatch, auth_env, auth_key, expected):
+    monkeypatch.setenv("TEST_API_KEY", "env-placeholder")
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[cleanup]\nmodel = "test"\nsystem_prompt = "Test"\nauth_mode = "bearer"\n'
+        f'auth_env = "{auth_env}"\nauth_key = "{auth_key}"\n',
+        encoding="utf-8",
+    )
+    assert load_config(path).cleanup.auth_headers() == {"Authorization": f"Bearer {expected}"}
+
+
+@pytest.mark.parametrize(("auth_key", "message"), [
+    ("invalid placeholder", r"\[cleanup\]\.auth_key"),
+    ("", "environment variable name or set auth_key"),
+])
+def test_cleanup_config_rejects_invalid_keys(tmp_path, auth_key, message):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[cleanup]\nmodel = "test"\nsystem_prompt = "Test"\nauth_mode = "bearer"\n'
+        f'auth_key = "{auth_key}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=message) as error:
+        load_config(path)
+    assert "placeholder" not in str(error.value)
+
+
 def test_prompt_is_resolved_relative_to_config(tmp_path):
     prompt = "First line.\nDeuxième ligne.\n"
     (tmp_path / "instructions.txt").write_bytes(prompt.encode("utf-8"))
@@ -98,21 +150,21 @@ def test_model_selection_and_cache_path(tmp_path, model):
     asr = load_config(config).asr
     assert asr.model == ("small" if model else "large-v3-turbo")
     assert asr.cache_dir == tmp_path / "models"
-    assert asr.idle_timeout_seconds == 600
+    assert asr.timeout_seconds == 180
 
 
-@pytest.mark.parametrize("timeout", [0, 12.5])
-def test_model_idle_timeout_can_be_changed_or_disabled(tmp_path, timeout):
+@pytest.mark.parametrize("timeout", [1, 12.5])
+def test_model_timeout_can_be_changed(tmp_path, timeout):
     config = tmp_path / "custom.toml"
-    config.write_text(f"[asr]\nidle_timeout_seconds = {timeout}\n[cleanup]\nenabled = false\n",
+    config.write_text(f"[asr]\ntimeout_seconds = {timeout}\n[cleanup]\nenabled = false\n",
                       encoding="utf-8")
-    assert load_config(config).asr.idle_timeout_seconds == timeout
+    assert load_config(config).asr.timeout_seconds == timeout
 
 
 @pytest.mark.parametrize(("extra", "error"), [
     ('[audio]\nmax_duration_seconds = inf\n', "max_duration_seconds"),
     ('[audio]\nmax_duration_seconds = true\n', "max_duration_seconds"),
-    ('[asr]\nidle_timeout_seconds = -1\n', "idle_timeout_seconds"),
+    ('[asr]\ntimeout_seconds = -1\n', "timeout_seconds"),
     ('[hotkeys]\ntoggle = "Ctrl+Y"\n', "must differ"),
     ('[hotkeys]\nstop = "Ctrl+Y"\n', "must differ"),
     ('[hotkeys]\ntoggle = "Banana+Y"\n', "shortcut"),

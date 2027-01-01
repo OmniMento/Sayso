@@ -15,11 +15,14 @@ def test_portable_desktop_creates_config_and_preserves_user_edits(tmp_path, monk
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "argv", ["Sayso.exe"])
-    def run_desktop(config, *, update_config):
+    def run_desktop(config, *, config_path, update_config):
+        assert config_path == update_config
         loaded.append(config)
         config_paths.append(update_config)
 
-    monkeypatch.setitem(sys.modules, "voice_input.desktop", SimpleNamespace(run_desktop=run_desktop))
+    monkeypatch.setitem(sys.modules, "voice_input.desktop", SimpleNamespace(
+        run_desktop=run_desktop, show_config_error=lambda *_: None,
+    ))
     monkeypatch.setattr(windows_portable, "register_autostart", lambda: registrations.append(True))
 
     assert cli.main() == 0

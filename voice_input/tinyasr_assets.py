@@ -31,6 +31,12 @@ class AssetError(ValueError):
     pass
 
 
+def bundled_helper() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parents[1] / "tinyasr" / "sayso-tinyasr.exe"
+    return Path(__file__).resolve().parents[1] / "tools" / "sayso-tinyasr" / "target" / "release" / "sayso-tinyasr.exe"
+
+
 def helper_platform() -> str:
     machine = platform.machine().lower()
     if sys.platform == "win32" and machine in ("amd64", "x86_64"):
@@ -104,19 +110,29 @@ class TinyAsrAssets:
             or not all(isinstance(manifest[key], dict) for key in ("helpers", "models", "vad"))
         ):
             raise AssetError("Invalid TinyASR v1 asset manifest.")
-        if target not in manifest["helpers"]:
-            if not override:
-                raise AssetError("TinyASR public auto-download is pending a published helper. "
-                                 f"For development, set {MANIFEST_ENV} to a local manifest.")
+        if override and target not in manifest["helpers"]:
             raise AssetError(f"TinyASR manifest has no helper for {target}.")
         if model not in manifest["models"]:
             raise AssetError(f"TinyASR manifest has no model pack for {model}.")
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         directory = (local / "Sayso" / "cache" / "tinyasr" / f"v{manifest['version']}").absolute()
         development = bool(override)
+        if override:
+            helper = Asset.parse("sayso-tinyasr.exe", manifest["helpers"][target], True)
+        else:
+            source = bundled_helper()
+            try:
+                size = source.stat().st_size
+                if not 0 < size <= MAX_ASSET_SIZE:
+                    raise OSError("Invalid helper size")
+                with source.open("rb") as file:
+                    digest = hashlib.file_digest(file, "sha256").hexdigest()
+            except OSError:
+                raise AssetError("TinyASR helper is missing from the app. Rebuild or reinstall Sayso.") from None
+            helper = Asset("sayso-tinyasr.exe", digest, size, source)
         return cls(
             directory, development,
-            Asset.parse("sayso-tinyasr.exe", manifest["helpers"][target], development),
+            helper,
             Asset.parse(f"{model}.tzf.gz", manifest["models"][model], development),
             Asset.parse("silero_vad.onnx.gz", manifest["vad"], development),
         )
@@ -198,7 +214,7 @@ class TinyAsrAssets:
 
     def resolve(self, report: AssetReporter, check_cancel: Callable[[], None]) -> tuple[Path, Path, Path]:
         return (
-            self._fetch(self.helper, report, check_cancel),
+            self._fetch(self.helper, report, check_cancel) if self.development else self.helper.source,
             self._fetch(self.model, report, check_cancel),
             self._fetch(self.vad, report, check_cancel),
         )

@@ -3,17 +3,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from voice_input.adapters import FasterWhisperAdapter, ModelStatus
-from voice_input.config import FasterWhisperConfig, WhisperCliConfig
+from voice_input.config import WhisperCliConfig
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows notification area")
-@pytest.mark.parametrize(("status", "description", "greyed_out"), [
-    (ModelStatus.NOT_LOADED, "not loaded", True),
-    (ModelStatus.LOADED, "loaded", False),
-    (ModelStatus.UNLOADED, "unloaded to free memory", True),
-])
-def test_native_tray_menu_shows_current_model_status(monkeypatch, status, description, greyed_out):
+def test_native_tray_menu(monkeypatch):
     from voice_input import windows_tray as tray
 
     entries = []
@@ -24,8 +18,6 @@ def test_native_tray_menu_shows_current_model_status(monkeypatch, status, descri
         append_menu(menu, flags, item_id, label)
 
     def track(menu, *_):
-        flags = tray.gui.GetMenuState(menu, tray.MENU_MODEL, tray.win.MF_BYCOMMAND)
-        assert bool(flags & tray.win.MF_GRAYED) == greyed_out
         return 0
 
     monkeypatch.setattr(tray.gui, "AppendMenu", append)
@@ -33,12 +25,8 @@ def test_native_tray_menu_shows_current_model_status(monkeypatch, status, descri
     monkeypatch.setattr(tray.gui, "GetCursorPos", lambda: (0, 0))
     monkeypatch.setattr(tray.gui, "TrackPopupMenu", track)
     monkeypatch.setattr(tray.gui, "PostMessage", lambda *_: None)
-    whisper = FasterWhisperAdapter(FasterWhisperConfig("large-v3-turbo", "cpu", None))
-    whisper.model_status = status
-
-    assert tray.WindowsTray._show_menu(SimpleNamespace(model=whisper), 0) == 0
+    assert tray.WindowsTray._show_menu(SimpleNamespace(), 0) == 0
     assert (tray.MENU_HISTORY, "History") in entries
-    assert (tray.MENU_MODEL, f"Faster Whisper: large-v3-turbo ({description})") in entries
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows notification area")
@@ -102,8 +90,7 @@ def test_main_window_close_and_tray_quit(monkeypatch, tmp_path, icon_registered)
             return 1
 
     class Tray(windows_tray.WindowsTray):
-        def __init__(self, root, _icon, model, open_history):
-            assert model is None
+        def __init__(self, root, _icon, open_history):
             root.tray = self
             self.root = root
             self.command = 0
@@ -129,5 +116,5 @@ def test_main_window_close_and_tray_quit(monkeypatch, tmp_path, icon_registered)
         audio=None, asr=WhisperCliConfig(("whisper", "{audio}"), tmp_path, 180, None),
         cleanup=SimpleNamespace(enabled=False),
         hotkeys=SimpleNamespace(enabled=False),
-    ))
+    ), config_path=tmp_path / "config.toml")
     assert root.destroyed

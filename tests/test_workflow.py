@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from voice_input.adapters import OpenAICleanup, WorkError
+from voice_input.adapters import ModelSetupProgress, ModelSetupStage, OpenAICleanup, WorkError
 from voice_input.config import Hotkeys, Shortcut, load_config
 from voice_input.hotkeys import KeyPresses
 from voice_input.workflow import Controller, Finished, Hotkey, Pipeline, Progress, State
@@ -19,6 +19,7 @@ class View:
         self.history = []
         self.review = None
         self.cleanup_failed = False
+        self.setup_progress = []
 
     def status(self, state, message):
         self.history.append((state, message))
@@ -30,6 +31,9 @@ class View:
 
     def close_review(self):
         self.review = None
+
+    def model_setup(self, progress):
+        self.setup_progress.append(progress)
 
 
 class Cleaner:
@@ -66,15 +70,109 @@ def until(controller, events, state):
         controller.handle(events.get(timeout=3))
 
 
-def test_recording_waits_for_model_preload(app):
+def test_recording_prepares_on_first_request_and_starts_automatically(app):
     controller, view, events = app(lambda *_: True, lambda *_: "Ready to dictate.")
-    controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=lambda _report_setup: None))
+    calls = []
+    controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=lambda _report_setup, _cancel: calls.append(True)))
+    assert controller.state is State.IDLE and calls == []
     controller.handle(Hotkey.TOGGLE)
     assert controller.state is State.LOADING
-    until(controller, events, State.IDLE)
-    controller.handle(Hotkey.TOGGLE)
     until(controller, events, State.REVIEW)
+    assert calls == [True]
     assert view.review == "Ready to dictate."
+
+
+def test_preparation_failure_returns_to_idle_and_can_retry(app):
+    attempts = []
+    def prepare(_, _cancel):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise WorkError("Setup failed.")
+    controller, view, events = app(lambda *_: True, lambda *_: "Done.")
+    controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=prepare))
+    controller.toggle()
+    until(controller, events, State.IDLE)
+    assert view.history[-1] == (State.IDLE, "Setup failed.")
+    controller.toggle()
+    until(controller, events, State.REVIEW)
+    assert len(attempts) == 2 and view.review == "Done."
+
+
+def test_abort_during_setup_never_starts_recording(app):
+    started, release = Event(), Event()
+    recorded = []
+
+    def prepare(_report, cancel):
+        started.set()
+        assert release.wait(3)
+        assert cancel.is_set()
+
+    controller, _, events = app(lambda *_: recorded.append(True), lambda *_: "")
+    controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=prepare))
+    controller.toggle()
+    assert started.wait(3)
+    try:
+        controller.abort()
+        assert controller.state is State.IDLE
+    finally:
+        release.set()
+    controller.executor.submit(lambda: None).result(timeout=3)
+    while not events.empty():
+        controller.handle(events.get_nowait())
+    assert controller.state is State.IDLE and recorded == []
+
+
+def test_aborted_setup_events_do_not_affect_next_attempt(app):
+    first_started, first_release = Event(), Event()
+    second_started, second_release = Event(), Event()
+    attempts = []
+    progress = ModelSetupProgress(ModelSetupStage.DOWNLOADING, 1, 2)
+
+    def prepare(report, _cancel):
+        attempts.append(True)
+        if len(attempts) == 1:
+            first_started.set()
+            assert first_release.wait(3)
+            report(progress)
+            raise WorkError("Stale error")
+        second_started.set()
+        assert second_release.wait(3)
+
+    controller, view, events = app(lambda *_: True, lambda *_: "Done.")
+    controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=prepare))
+    controller.toggle()
+    assert first_started.wait(3)
+    controller.abort()
+    controller.toggle()
+    try:
+        first_release.set()
+        assert second_started.wait(3)
+        controller.handle(events.get(timeout=3))
+        controller.handle(events.get(timeout=3))
+        assert controller.state is State.LOADING
+        assert view.setup_progress == []
+    finally:
+        first_release.set()
+        second_release.set()
+    until(controller, events, State.REVIEW)
+    assert view.review == "Done."
+
+
+def test_shutdown_cancels_setup(app):
+    started = Event()
+    cancelled = Event()
+
+    def prepare(_report, cancel):
+        started.set()
+        if cancel.wait(3):
+            cancelled.set()
+
+    controller, _, events = app(lambda *_: pytest.fail("Unexpected recording"), lambda *_: "")
+    controller.prepare(SimpleNamespace(display_name="Test ASR", prepare=prepare))
+    controller.toggle()
+    assert started.wait(3)
+    controller.shutdown()
+    assert cancelled.is_set() and events.empty()
 
 
 def test_manual_stop_and_review_states(app):

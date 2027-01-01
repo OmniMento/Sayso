@@ -1,11 +1,6 @@
-# faster-whisper 1.2 uses av.open(metadata_errors=...), removed in PyAV 19.
-av>=18.1.1,<19
-faster-whisper>=1.2.1,<2
-huggingface-hub>=2.8,<3 # Aggregate snapshot byte progress.
 httpx>=0.29.0,<1
 pynput==1.8.2
 pywin32>=307,<400; sys_platform == "win32"
 sounddevice>=0.5.6,<1
 tomlkit>=0.13,<1
-tqdm>=4.70.2,<5
-truststore>=0.10,<1 # Use Windows certificate validation for TinyASR asset downloads.
+truststore>=0.10,<1 # Use system certificate validation for model downloads.
