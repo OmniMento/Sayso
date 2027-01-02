@@ -1,3 +1,4 @@
+from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -11,6 +12,72 @@ from voice_input.config import ConfigError, cleanup_endpoint, load_config, save_
 
 ROOT = Path(__file__).resolve().parents[1]
 ASR = '[asr]\nargv = ["whisper", "{audio}"]\n'
+
+
+@pytest.mark.parametrize("portable", [False, True])
+@pytest.mark.parametrize("invalid", [False, True])
+def test_restart_relaunches_with_updated_config_after_releasing_guard(tmp_path, monkeypatch, portable, invalid):
+    from voice_input import desktop, desktop_instance, windows_portable
+
+    config = tmp_path / "custom config.toml"
+    config.write_text(
+        "invalid =" if invalid else '[asr]\nmodel = "base"\n[cleanup]\nenabled = false\n', encoding="utf-8",
+    )
+    guard = []
+    calls = []
+
+    @contextmanager
+    def instance():
+        guard.append("acquired")
+        yield True
+        guard.append("released")
+
+    def fix_config():
+        config.write_text('[asr]\nmodel = "small"\n[cleanup]\nenabled = false\n', encoding="utf-8")
+        return True
+
+    def restart(configured, *, config_path, update_config):
+        assert not invalid and configured.asr.model == "base"
+        assert config_path == config and update_config == (config if portable else None)
+        return fix_config()
+
+    def config_error(path, _error):
+        assert invalid and path == config
+        return fix_config()
+
+    def launch(argv):
+        assert guard == ["acquired", "released"]
+        assert load_config(config).asr.model == "small"
+        calls.append(argv)
+
+    monkeypatch.setattr(desktop_instance, "desktop_instance", instance)
+    monkeypatch.setattr(desktop, "run_desktop", restart)
+    monkeypatch.setattr(desktop, "show_config_error", config_error)
+    monkeypatch.setattr(windows_portable, "user_config_path", lambda: tmp_path / "default.toml")
+    monkeypatch.setattr(windows_portable, "create_default_config", lambda _: None)
+    monkeypatch.setattr(windows_portable, "register_autostart", lambda: None)
+    monkeypatch.setattr(sys, "frozen", portable, raising=False)
+    monkeypatch.setattr(cli.subprocess, "Popen", launch)
+
+    assert cli.launch_desktop(config, portable=portable)
+    expected = [sys.executable]
+    if not portable:
+        expected.append(str(ROOT / "launch_voice_input.pyw"))
+    assert calls == [expected + ["--config", str(config)]]
+
+
+def test_restart_reports_process_launch_failure(tmp_path, monkeypatch):
+    from voice_input import desktop, desktop_instance
+
+    config = tmp_path / "config.toml"
+    config.write_text('[cleanup]\nenabled = false\n', encoding="utf-8")
+    monkeypatch.setattr(desktop_instance, "desktop_instance", lambda: nullcontext(True))
+    monkeypatch.setattr(desktop, "run_desktop", lambda *a, **kw: True)
+    def fail(_argv):
+        raise OSError("failed")
+    monkeypatch.setattr(cli.subprocess, "Popen", fail)
+    with pytest.raises(adapters.WorkError, match="Could not restart Sayso"):
+        cli.launch_desktop(config, portable=False)
 
 
 @pytest.mark.parametrize(("section", "adapter_type"), [

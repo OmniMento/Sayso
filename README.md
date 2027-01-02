@@ -83,8 +83,11 @@ config. To keep settings from an older build, copy your existing `config.toml`
 to this location before first launch, or pass `--config` to use it for a
 specific launch. Automatic sign-in launches use the per-user config.
 Use **Open config** in the main window to edit the config for the current
-launch. If the settings are invalid, Sayso opens the main window with the
-error and keeps recording disabled. Restart Sayso after saving your edits.
+launch, then save and click **Restart**. You can also choose **Restart Sayso**
+from the tray menu. If the settings are invalid, Sayso opens the main window
+with the error and keeps recording disabled; fix the file and click **Restart**.
+Restarting during dictation or review asks for confirmation because the current
+dictation and any review edits will be discarded.
 
 The first launch registers **Sayso** under **Task Manager → Startup apps**
 for the current user, without admin rights. Use that page to disable or

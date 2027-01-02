@@ -1,6 +1,7 @@
 from concurrent.futures import Future
 from contextlib import nullcontext
 from queue import SimpleQueue
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -216,6 +217,87 @@ def test_open_config_uses_current_launch_path(desktop_app, monkeypatch):
     assert view.root.invoke_button("Open config")
     assert len(calls) == 1 and calls[0][-1] == str(view.config_path)
     assert view.controller.state is State.IDLE
+
+
+def test_restart_button_requests_restart_when_idle(desktop_app, monkeypatch):
+    view, _ = desktop_app
+    quit_calls = []
+    monkeypatch.setattr(view.root, "quit", lambda: quit_calls.append(True), raising=False)
+    monkeypatch.setattr(desktop.messagebox, "askyesno", lambda *a, **kw: pytest.fail("Idle restart prompted"))
+    assert view.root.invoke_button("Restart")
+    assert view.restart_requested and quit_calls == [True]
+
+
+@pytest.mark.parametrize("state", [State.LOADING, State.RECORDING, State.TRANSCRIBING, State.CLEANING, State.REVIEW])
+def test_restart_protects_in_progress_dictation(desktop_app, monkeypatch, state):
+    view, _ = desktop_app
+    view.controller.state = state
+    quit_calls = []
+    prompts = []
+    monkeypatch.setattr(view.root, "quit", lambda: quit_calls.append(True), raising=False)
+    monkeypatch.setattr(desktop.messagebox, "askyesno", lambda *a, **kw: prompts.append((a, kw)) or False)
+    assert view.root.invoke_button("Restart")
+    assert not view.restart_requested and not quit_calls
+    assert "discard" in prompts[0][0][1] and prompts[0][1]["parent"] is view.root
+    monkeypatch.setattr(desktop.messagebox, "askyesno", lambda *a, **kw: True)
+    assert view.root.invoke_button("Restart")
+    assert view.restart_requested and quit_calls == [True]
+
+
+def test_restart_available_after_config_error(desktop_app, tmp_path, monkeypatch):
+    valid_view, _ = desktop_app
+    root = Root()
+    monkeypatch.setattr(desktop, "create_main_window", lambda: root)
+    monkeypatch.setattr(root, "deiconify", lambda: None, raising=False)
+    monkeypatch.setattr(root, "quit", lambda: None, raising=False)
+    monkeypatch.setattr(root, "mainloop", lambda: root.invoke_button("Restart"), raising=False)
+    monkeypatch.setattr(desktop, "DesktopView", type(valid_view))
+    assert desktop.show_config_error(tmp_path / "config.toml", "Invalid config.")
+    assert root.destroyed
+
+
+@pytest.mark.parametrize("times_out", [False, True])
+def test_restart_cancels_and_finishes_update_download_before_returning(tmp_path, monkeypatch, times_out):
+    root = Root()
+    calls = []
+    cancel = Event()
+    def finish_download(*, timeout):
+        assert timeout == 15
+        calls.append(("download", cancel.is_set()))
+        if times_out:
+            raise TimeoutError()
+
+    download = SimpleNamespace(result=finish_download)
+    updates = SimpleNamespace(cancel=cancel, download=download)
+    controller = SimpleNamespace(shutdown=lambda: calls.append(("shutdown", cancel.is_set())))
+    view = SimpleNamespace(
+        controller=controller, restart_requested=True, set_shortcuts=lambda *_: None,
+        open_history=lambda: None, restart=lambda: None,
+    )
+    monkeypatch.setattr(desktop, "create_main_window", lambda: root)
+    monkeypatch.setattr(desktop, "DesktopView", lambda *a, **kw: view)
+    monkeypatch.setattr(desktop, "UpdateControls", lambda *a, **kw: updates)
+    monkeypatch.setattr(desktop, "user_config_path", lambda: tmp_path / "default.toml", raising=False)
+    monkeypatch.setattr(desktop, "windows_updates", SimpleNamespace(
+        installed_version=lambda _: "1.0.0", apply_staged=lambda *a, **kw: False,
+    ), raising=False)
+    monkeypatch.setattr(root, "deiconify", lambda: None, raising=False)
+    monkeypatch.setattr(root, "mainloop", lambda: None, raising=False)
+    if desktop.sys.platform == "win32":
+        monkeypatch.setattr(desktop, "WindowsTray", lambda *a: SimpleNamespace(close=lambda: None))
+    config = SimpleNamespace(
+        audio=None, asr=None,
+        cleanup=SimpleNamespace(enabled=False), hotkeys=SimpleNamespace(enabled=False), auto_update=False,
+    )
+    monkeypatch.setattr(desktop, "make_asr_adapter", lambda _: SimpleNamespace(transcribe=lambda *a: ""))
+    if times_out:
+        with pytest.raises(WorkError, match="Could not stop the update"):
+            desktop.run_desktop(config, config_path=tmp_path / "config.toml", update_config=tmp_path / "config.toml")
+    else:
+        assert desktop.run_desktop(
+            config, config_path=tmp_path / "config.toml", update_config=tmp_path / "config.toml",
+        )
+    assert calls == [("shutdown", True), ("download", True)] and root.destroyed
 
 
 def test_incompatible_asr_opens_main_window_without_starting_recording(desktop_app, tmp_path, monkeypatch):

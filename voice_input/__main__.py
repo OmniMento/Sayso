@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from pathlib import Path
+import subprocess
 import sys
 
 from .adapters import OpenAICleanup, WorkError
@@ -18,6 +19,7 @@ def windows_message(message: str, icon: int) -> None:
 def launch_desktop(config_path: Path | None, *, portable: bool) -> bool:
     from .desktop_instance import desktop_instance
 
+    valid = True
     with desktop_instance() as acquired:
         if not acquired:
             return True
@@ -35,16 +37,27 @@ def launch_desktop(config_path: Path | None, *, portable: bool) -> bool:
         try:
             config = load_config(settings_path)
         except ConfigError as exc:
-            show_config_error(settings_path, str(exc))
-            return False
+            restart = show_config_error(settings_path, str(exc))
+            valid = False
+        else:
+            if portable:
+                try:
+                    register_autostart()
+                except OSError as exc:
+                    windows_message(f"Could not register Sayso to start at sign-in.\n\n{exc}", 0x30)
+            restart = run_desktop(config, config_path=settings_path, update_config=settings_path if portable else None)
 
-        if portable:
-            try:
-                register_autostart()
-            except OSError as exc:
-                windows_message(f"Could not register Sayso to start at sign-in.\n\n{exc}", 0x30)
-        run_desktop(config, config_path=settings_path, update_config=settings_path if portable else None)
+    if restart:
+        argv = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            argv.append(str(Path(__file__).resolve().parent.parent / "launch_voice_input.pyw"))
+        argv.extend(("--config", str(settings_path)))
+        try:
+            subprocess.Popen(argv)
+        except OSError as exc:
+            raise WorkError("Could not restart Sayso. Start it again manually.") from exc
         return True
+    return valid
 
 
 def main() -> int:

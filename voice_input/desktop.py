@@ -463,6 +463,7 @@ class DesktopView:
         self.history_window: HistoryWindow | None = None
         self.dictation: DictationWindow | None = None
         self.setup: ModelSetupWindow | None = None
+        self.restart_requested = False
         self.recording_border = RecordingBorder(root)
         root.title("Sayso")
         root.configure(background=BACKGROUND)
@@ -482,7 +483,11 @@ class DesktopView:
         self.abort_button = CanvasButton(controls, "Abort", self._abort, width=86)
         self.abort_button.canvas.pack(side="left", padx=(8, 0))
         CanvasButton(controls, "History", self.open_history, width=88).canvas.pack(side="right")
-        CanvasButton(controls, "Open config", self.open_config, width=116).canvas.pack(side="right", padx=(0, 8))
+
+        settings = surface(root, height=42)
+        settings.pack(fill="x", padx=24, pady=(0, 12))
+        CanvasButton(settings, "Open config", self.open_config, width=116).canvas.pack(side="left")
+        CanvasButton(settings, "Restart", self.restart, width=100).canvas.pack(side="left", padx=(8, 0))
 
         self.shortcuts = surface(root, height=64)
         self.shortcuts.pack(fill="x", padx=24, pady=(0, 6))
@@ -500,6 +505,16 @@ class DesktopView:
     def _abort(self):
         if self.controller is not None:
             self.controller.abort()
+
+    def restart(self) -> None:
+        if self.controller is not None and self.controller.state is not State.IDLE:
+            if not messagebox.askyesno(
+                "Restart Sayso", "Restarting will discard the current dictation and any review edits. Continue?",
+                parent=self.root,
+            ):
+                return
+        self.restart_requested = True
+        self.root.quit()
 
     def open_config(self) -> None:
         path = self.config_path
@@ -624,20 +639,21 @@ def create_main_window() -> tk.Tk:
     return root
 
 
-def show_config_error(config_path: Path, error: str) -> None:
+def show_config_error(config_path: Path, error: str) -> bool:
     root = create_main_window()
     try:
         view = DesktopView(root, None, TranscriptHistory(history_path()), config_path=config_path)
         view.status(State.CONFIG_ERROR, error)
-        view.set_shortcuts("Edit the config, then quit and restart Sayso.")
+        view.set_shortcuts("Edit the config, save it, then click Restart.")
         root.protocol("WM_DELETE_WINDOW", root.quit)
         root.deiconify()
         root.mainloop()
+        return view.restart_requested
     finally:
         root.destroy()
 
 
-def run_desktop(config: Config, *, config_path: Path, update_config: Path | None = None) -> None:
+def run_desktop(config: Config, *, config_path: Path, update_config: Path | None = None) -> bool:
     installed = None
     if update_config is not None:
         update_folder = user_config_path().parent / "updates"
@@ -645,7 +661,7 @@ def run_desktop(config: Config, *, config_path: Path, update_config: Path | None
         if installed is not None and windows_updates.apply_staged(
             update_folder, installed, automatic=config.auto_update,
         ):
-            return
+            return False
 
     adapter = make_asr_adapter(config.asr)
     preparable = adapter if isinstance(adapter, PreparableAsr) else None
@@ -698,6 +714,8 @@ def run_desktop(config: Config, *, config_path: Path, update_config: Path | None
         nonlocal listener
         if tray is not None:
             tray.dispatch()
+            if view.restart_requested:
+                return
         if listener is not None and not listener.is_alive():
             view.set_shortcuts("Global shortcuts unavailable. Use the buttons.")
             root.deiconify()
@@ -722,13 +740,15 @@ def run_desktop(config: Config, *, config_path: Path, update_config: Path | None
     try:
         if sys.platform == "win32":
             try:
-                tray = WindowsTray(root, ASSETS / "sayso.ico", view.open_history)
+                tray = WindowsTray(root, ASSETS / "sayso.ico", view.open_history, view.restart)
             except (OSError, pywintypes.error):
                 logging.getLogger(__name__).warning("Could not start the Sayso tray.", exc_info=True)
                 root.deiconify()
         root.after(20, drain)
         root.mainloop()
     finally:
+        if view.restart_requested and updates is not None:
+            updates.cancel.set()
         try:
             controller.shutdown()
         finally:
@@ -741,4 +761,12 @@ def run_desktop(config: Config, *, config_path: Path, update_config: Path | None
                     if tray is not None:
                         tray.close()
                 finally:
-                    root.destroy()
+                    try:
+                        if view.restart_requested and updates is not None and updates.download is not None:
+                            try:
+                                updates.download.result(timeout=15)
+                            except TimeoutError:
+                                raise WorkError("Could not stop the update. Start Sayso again manually.") from None
+                    finally:
+                        root.destroy()
+    return view.restart_requested

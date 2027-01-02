@@ -17,14 +17,16 @@ from .windows_focus import activate_window
 LOGGER = logging.getLogger(__name__)
 MENU_OPEN = 1
 MENU_QUIT = 2
+MENU_RESTART = 3
 MENU_HISTORY = 4
 TRAY_MESSAGE = win.WM_APP + 1
 
 
 class WindowsTray:
-    def __init__(self, root: tk.Tk, icon: Path, open_history: Callable[[], None]):
+    def __init__(self, root: tk.Tk, icon: Path, open_history: Callable[[], None], restart: Callable[[], None]):
         self.root = root
         self.open_history = open_history
+        self.restart = restart
         self.window = 0
         self.icon = 0
         self.icon_registered = False
@@ -77,6 +79,8 @@ class WindowsTray:
             activate_window(self.root.winfo_id())
         elif command == MENU_QUIT:
             self.root.quit()
+        elif command == MENU_RESTART:
+            self.restart()
         elif command == MENU_HISTORY:
             self.open_history()
 
@@ -93,6 +97,7 @@ class WindowsTray:
             gui.AppendMenu(menu, win.MF_STRING, MENU_OPEN, f"Open Sayso — {version_label()}")
             gui.AppendMenu(menu, win.MF_STRING, MENU_HISTORY, "History")
             gui.AppendMenu(menu, win.MF_SEPARATOR, 0, "")
+            gui.AppendMenu(menu, win.MF_STRING, MENU_RESTART, "Restart Sayso")
             gui.AppendMenu(menu, win.MF_STRING, MENU_QUIT, "Quit Sayso")
 
             # Its owner must be in the foreground so the menu dismisses on click-away.
