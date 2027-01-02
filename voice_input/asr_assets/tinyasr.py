@@ -1,7 +1,7 @@
 """Fetch and verify the selected TinyASR artifacts in a per-user cache."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -16,9 +16,12 @@ from time import monotonic
 from typing import Callable, Iterator
 
 import httpx
+from pydantic import ValidationError
 import truststore
 
-from .tinyasr_manifest import MANIFEST
+from ..schemas.assets import Asset, TinyAssetSet
+from ..schemas.external import TinyAssetInput, TinyManifestInput
+from .manifest import MANIFEST
 
 
 MANIFEST_ENV = "SAYSO_TINYASR_MANIFEST"
@@ -33,8 +36,8 @@ class AssetError(ValueError):
 
 def bundled_helper() -> Path:
     if getattr(sys, "frozen", False):
-        return Path(__file__).resolve().parents[1] / "tinyasr" / "sayso-tinyasr.exe"
-    return Path(__file__).resolve().parents[1] / "tools" / "sayso-tinyasr" / "target" / "release" / "sayso-tinyasr.exe"
+        return Path(__file__).resolve().parents[2] / "tinyasr" / "sayso-tinyasr.exe"
+    return Path(__file__).resolve().parents[2] / "tools" / "sayso-tinyasr" / "target" / "release" / "sayso-tinyasr.exe"
 
 
 def helper_platform() -> str:
@@ -54,71 +57,53 @@ def validate_url(url: httpx.URL, development: bool) -> None:
         raise AssetError("TinyASR asset URLs must use HTTPS (or loopback HTTP for development).")
 
 
-@dataclass(frozen=True)
-class Asset:
-    filename: str
-    sha256: str
-    size: int
-    source: Path | httpx.URL
-
-    @classmethod
-    def parse(cls, filename: str, entry: dict, development: bool) -> "Asset":
-        if not isinstance(entry, dict) or set(entry) - {"size", "sha256", "path", "url"}:
-            raise AssetError(f"Invalid TinyASR manifest entry for {filename}.")
-        size, sha256 = entry.get("size"), entry.get("sha256")
-        if (
-            type(size) is not int or not 0 < size <= MAX_ASSET_SIZE
-            or not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256)
-        ):
-            raise AssetError(f"Invalid TinyASR size or SHA-256 for {filename}.")
-        try:
-            if development and "path" in entry and "url" not in entry:
-                source = Path(entry["path"])
-                if source.is_absolute() and "\0" not in str(source):
-                    return cls(filename, sha256, size, source)
-            elif "url" in entry and "path" not in entry:
-                if isinstance(entry["url"], str):
-                    url = httpx.URL(entry["url"])
-                    validate_url(url, development)
-                    return cls(filename, sha256, size, url)
-        except (TypeError, httpx.InvalidURL):
-            pass
-        raise AssetError(f"Invalid TinyASR source for {filename}.")
+def parse_asset(filename: str, entry: object, development: bool) -> Asset:
+    try:
+        spec = TinyAssetInput.model_validate(entry)
+    except ValidationError:
+        raise AssetError(f"Invalid TinyASR manifest entry for {filename}.") from None
+    if not 0 < spec.size <= MAX_ASSET_SIZE or not re.fullmatch(r"[0-9a-f]{64}", spec.sha256):
+        raise AssetError(f"Invalid TinyASR size or SHA-256 for {filename}.")
+    try:
+        if development and spec.path is not None and "url" not in spec.model_fields_set:
+            source = Path(spec.path)
+            if source.is_absolute() and "\0" not in str(source):
+                return Asset(filename, spec.sha256, spec.size, source)
+        elif spec.url is not None and "path" not in spec.model_fields_set:
+            url = httpx.URL(spec.url)
+            validate_url(url, development)
+            return Asset(filename, spec.sha256, spec.size, url)
+    except (TypeError, httpx.InvalidURL):
+        pass
+    raise AssetError(f"Invalid TinyASR source for {filename}.")
 
 
-@dataclass(frozen=True)
-class TinyAsrAssets:
-    directory: Path
-    development: bool
-    helper: Asset
-    model: Asset
-    vad: Asset
-
+class TinyAsrAssets(TinyAssetSet):
     @classmethod
     def for_model(cls, model: str) -> "TinyAsrAssets":
         target = helper_platform()
         override = os.environ.get(MANIFEST_ENV)
-        manifest = MANIFEST
+        manifest = asdict(MANIFEST)
         if override:
             try:
                 manifest = json.loads(Path(override).read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 raise AssetError(f"Cannot read {MANIFEST_ENV} as a local JSON manifest.") from None
-        if (
-            not isinstance(manifest, dict) or set(manifest) != {"version", "helpers", "models", "vad"}
-            or type(manifest["version"]) is not int or manifest["version"] != 1
-            or not all(isinstance(manifest[key], dict) for key in ("helpers", "models", "vad"))
-        ):
+        try:
+            manifest = TinyManifestInput.model_validate(manifest)
+        except ValidationError:
+            raise AssetError("Invalid TinyASR v1 asset manifest.") from None
+        if manifest.version != 1:
             raise AssetError("Invalid TinyASR v1 asset manifest.")
-        if override and target not in manifest["helpers"]:
+        if override and target not in manifest.helpers:
             raise AssetError(f"TinyASR manifest has no helper for {target}.")
-        if model not in manifest["models"]:
+        if model not in manifest.models:
             raise AssetError(f"TinyASR manifest has no model pack for {model}.")
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        directory = (local / "Sayso" / "cache" / "tinyasr" / f"v{manifest['version']}").absolute()
+        directory = (local / "Sayso" / "cache" / "tinyasr" / f"v{manifest.version}").absolute()
         development = bool(override)
         if override:
-            helper = Asset.parse("sayso-tinyasr.exe", manifest["helpers"][target], True)
+            helper = parse_asset("sayso-tinyasr.exe", manifest.helpers[target], True)
         else:
             source = bundled_helper()
             try:
@@ -133,8 +118,8 @@ class TinyAsrAssets:
         return cls(
             directory, development,
             helper,
-            Asset.parse(f"{model}.tzf.gz", manifest["models"][model], development),
-            Asset.parse("silero_vad.onnx.gz", manifest["vad"], development),
+            parse_asset(f"{model}.tzf.gz", manifest.models[model], development),
+            parse_asset("silero_vad.onnx.gz", manifest.vad, development),
         )
 
     @contextmanager

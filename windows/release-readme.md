@@ -15,8 +15,8 @@
 
 ## Settings and updates
 
-- Settings live in `%LOCALAPPDATA%\Sayso\config.toml`. Restart Sayso after editing. The model cache stays beside the config.
-- Click the notification-area icon to open Sayso. Closing the main window sends it back to the background. To exit, right-click the icon and choose **Quit Sayso**.
+- Settings live in `%LOCALAPPDATA%\Sayso\config.toml`. Choose **Open config** in the main window or tray menu to edit them; **Save & restart** applies them automatically. The model cache stays beside the config.
+- Sayso starts in the notification area; click its icon to open the main window. Closing that window sends Sayso back to the background. To exit, right-click the icon and choose **Quit Sayso**.
 - whisper.cpp runs locally on the CPU and releases model memory after each transcription.
 - Transcription runs locally. Text cleanup is optional and off by default. If a configured cleanup service is unavailable, Sayso shows the original transcript in an orange review.
 - Open Sayso from the notification area to check for updates. When an update is available, click **Update** to see download progress. Sayso restarts to finish installing.
@@ -50,7 +50,7 @@ timeout_seconds = 180
 
 [cleanup]
 enabled = false
-provider = "openai"
+provider = "lm_studio"           # Also: ollama, llama_cpp, vllm, custom.
 endpoint = "http://127.0.0.1:1234/v1/chat/completions"
 model = "your-cleanup-model-id"
 allow_remote = false
@@ -66,7 +66,13 @@ user_prefix = ""                 # Optional prefix sent on a separate line befor
 ```
 
 To enable cleanup, set `enabled = true` under `[cleanup]` and replace the
-dummy model ID with the one your server reports. If it requires
+dummy model ID with the one your server reports. Select a provider in **Open
+config** or in the TOML file. Its default endpoint can be edited to change
+the host, IP address, port or path. When changing providers in TOML, also
+change or remove any explicit `endpoint`. Start the server separately; Sayso does not
+install cleanup models. `custom` accepts an OpenAI-compatible Chat Completions
+URL. The older `openai` provider remains supported as a generic alias with the
+LM Studio default URL. If the server requires
 authentication, select the matching `auth_mode` and either set the environment
 variable named by `auth_env` before launching Sayso or enter `auth_key` in your
 private config. For a remote server,

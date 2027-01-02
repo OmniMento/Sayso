@@ -4,11 +4,9 @@ from concurrent.futures import Future
 from functools import partial
 import logging
 from math import sqrt
-import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sqlite3
-import subprocess
 import sys
 from threading import Event, Thread
 import tkinter as tk
@@ -19,13 +17,15 @@ from .adapters import (
     ModelSetupProgress, ModelSetupStage, OpenAICleanup, PreparableAsr, WorkError,
     make_asr_adapter, record_wav,
 )
-from .config import Config, Hotkeys, Shortcut, save_auto_update
-from .desktop_art import (
+from .config import Config, ConfigError, Hotkeys, Shortcut, save_auto_update
+from .config_editor import ConfigDocument
+from .ui.config_window import ConfigWindow
+from .ui.art import (
     AMBER, ASSETS, BACKGROUND, BORDER, FONT, LAVENDER, LIGHT_ON_VIOLET, MINT, MUTED, PANEL, TEXT,
     CanvasButton, ProgressTrack, brand, label, ripple, rounded, scroll_track, surface,
 )
 from .history import TranscriptHistory, history_path
-from .history_window import HistoryWindow
+from .ui.history_window import HistoryWindow
 from .hotkeys import on_wayland, start_listener
 from .version import version_label
 from .workflow import Controller, EventQueue, Pipeline, Prepared, State
@@ -33,12 +33,12 @@ from .workflow import Controller, EventQueue, Pipeline, Prepared, State
 if sys.platform == "win32":
     import pywintypes
 
-    from .windows_focus import activate_window, center_window, foreground_window, monitor_work_area, restore_window
-    from .windows_tray import WindowsTray
+    from .windows.focus import activate_window, center_window, foreground_window, monitor_work_area, restore_window
+    from .windows.tray import WindowsTray
 
     if getattr(sys, "frozen", False):
-        from . import windows_updates
-        from .windows_portable import user_config_path
+        from .windows import updates as windows_updates
+        from .windows.portable import user_config_path
 
 
 class RecordingBorder:
@@ -461,6 +461,7 @@ class DesktopView:
         self.setup_display = setup_display
         self.history = history
         self.history_window: HistoryWindow | None = None
+        self.config_window: ConfigWindow | None = None
         self.dictation: DictationWindow | None = None
         self.setup: ModelSetupWindow | None = None
         self.restart_requested = False
@@ -506,31 +507,37 @@ class DesktopView:
         if self.controller is not None:
             self.controller.abort()
 
-    def restart(self) -> None:
+    def restart(self) -> bool:
         if self.controller is not None and self.controller.state is not State.IDLE:
             if not messagebox.askyesno(
                 "Restart Sayso", "Restarting will discard the current dictation and any review edits. Continue?",
-                parent=self.root,
+                parent=self.config_window.window if self.config_window is not None else self.root,
             ):
-                return
+                return False
+        if self.config_window is not None and not self.config_window.confirm_discard():
+            return False
         self.restart_requested = True
         self.root.quit()
+        return True
+
+    def quit(self) -> None:
+        if self.config_window is None or self.config_window.confirm_discard():
+            self.root.quit()
 
     def open_config(self) -> None:
-        path = self.config_path
-        try:
-            if sys.platform == "win32":
-                editor = Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe"
-                subprocess.Popen([str(editor), str(path)], creationflags=subprocess.CREATE_NO_WINDOW)
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-t", str(path)])
-            elif path.suffix.lower() == ".toml" and path.is_file():
-                subprocess.Popen(["xdg-open", str(path)])
-            else:
-                raise OSError("No editor for this path")
-        except (OSError, KeyError):
-            messagebox.showerror("Sayso", f"Could not open the config file. Open it in a text editor:\n\n{path}",
-                                 parent=self.root)
+        if self.config_window is None:
+            try:
+                document = ConfigDocument(self.config_path)
+            except ConfigError as exc:
+                messagebox.showerror("Config", f"{exc}\n\nRepair the file in a text editor.", parent=self.root)
+                return
+            self.config_window = ConfigWindow(self.root, document, self.close_config, self.restart)
+        self.config_window.show()
+
+    def close_config(self) -> None:
+        if self.config_window is not None:
+            self.config_window.window.destroy()
+            self.config_window = None
 
     def open_history(self) -> None:
         if self.history_window is None:
@@ -644,8 +651,8 @@ def show_config_error(config_path: Path, error: str) -> bool:
     try:
         view = DesktopView(root, None, TranscriptHistory(history_path()), config_path=config_path)
         view.status(State.CONFIG_ERROR, error)
-        view.set_shortcuts("Edit the config, save it, then click Restart.")
-        root.protocol("WM_DELETE_WINDOW", root.quit)
+        view.set_shortcuts("Fix the config, then save or click Restart.")
+        root.protocol("WM_DELETE_WINDOW", view.quit)
         root.deiconify()
         root.mainloop()
         return view.restart_requested
@@ -698,7 +705,6 @@ def run_desktop(config: Config, *, config_path: Path, update_config: Path | None
         except Exception:
             hotkey_status = "Global shortcuts unavailable. Use the buttons."
     view.set_shortcuts(hotkey_status, config.hotkeys if listener is not None else None)
-    root.deiconify()
 
     tray = None
 
@@ -706,7 +712,7 @@ def run_desktop(config: Config, *, config_path: Path, update_config: Path | None
         if tray is not None and tray.icon_registered:
             root.withdraw()
         else:
-            root.quit()
+            view.quit()
 
     root.protocol("WM_DELETE_WINDOW", close_main_window)
 
@@ -740,10 +746,12 @@ def run_desktop(config: Config, *, config_path: Path, update_config: Path | None
     try:
         if sys.platform == "win32":
             try:
-                tray = WindowsTray(root, ASSETS / "sayso.ico", view.open_history, view.restart)
+                tray = WindowsTray(root, ASSETS / "sayso.ico", view.open_history, view.open_config,
+                                   view.restart, view.quit)
             except (OSError, pywintypes.error):
                 logging.getLogger(__name__).warning("Could not start the Sayso tray.", exc_info=True)
-                root.deiconify()
+        if tray is None or not tray.icon_registered:
+            root.deiconify()
         root.after(20, drain)
         root.mainloop()
     finally:

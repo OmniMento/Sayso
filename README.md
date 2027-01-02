@@ -82,10 +82,12 @@ backend, then restart Sayso. Replacing the executable does not replace the
 config. To keep settings from an older build, copy your existing `config.toml`
 to this location before first launch, or pass `--config` to use it for a
 specific launch. Automatic sign-in launches use the per-user config.
-Use **Open config** in the main window to edit the config for the current
-launch, then save and click **Restart**. You can also choose **Restart Sayso**
-from the tray menu. If the settings are invalid, Sayso opens the main window
-with the error and keeps recording disabled; fix the file and click **Restart**.
+Use **Open config** in the main window or tray menu to edit the current
+launch's settings by section. **Save & restart** saves and restarts Sayso
+automatically. The ASR provider and model lists contain
+the bundled, verified options. Cleanup model IDs are entered manually because
+they depend on the separate server. If the settings are invalid, Sayso opens the main
+window with the error and keeps recording disabled; fix the file and save or click **Restart**.
 Restarting during dictation or review asks for confirmation because the current
 dictation and any review edits will be discarded.
 
@@ -93,7 +95,9 @@ The first launch registers **Sayso** under **Task Manager → Startup apps**
 for the current user, without admin rights. Use that page to disable or
 re-enable it. If you move the portable folder, launch Sayso once in the new
 location to update its automatic entry. Look for **Sayso** in the Windows
-notification area (check the **^** hidden-icons menu). Click it to open Sayso.
+notification area (check the **^** hidden-icons menu). Sayso starts there
+without showing its main window; click the icon to open it. If the tray icon
+is unavailable, the main window opens instead.
 Closing the main window sends Sayso back to the background. Right-click the icon
 and choose **Quit Sayso** to exit. The app also appears under
 **Processes → Sayso** (check **Background processes** when its window is hidden)
@@ -271,9 +275,21 @@ Install the executable and model yourself; Sayso does not download them.
 The Windows app bundles the TinyASR helper, but not the model or VAD. The
 helper contains the TinyASR Rust library and Sayso's WAV-reading, model/VAD
 loading, and transcription wrapper; it runs as a separate process. Select
-`tinyasr` with [the example config](config.tinyasr.example.toml). `en-ru-uk`
-requires one language (`en`, `ru`, or `uk`); `auto` is not supported. Sayso
-uses the bundled helper and downloads only that pack and Silero VAD on the
+`tinyasr` with [the example config](config.tinyasr.example.toml) or the config
+window. Choose one of these model packs and one of its language codes:
+
+| Model | Language codes |
+| --- | --- |
+| `en-ru-uk` | `en`, `ru`, `uk` |
+| `en-es-it-pt` | `en`, `es`, `it`, `pt` |
+| `fr-de` | `fr`, `de` |
+| `pl-cs-sk` | `pl`, `cs`, `sk` |
+| `nl-sv-no-da-is-af` | `nl`, `sv`, `no`, `da`, `is`, `af` |
+| `hu-fi-et` | `hu`, `fi`, `et` |
+| `ro-sq` | `ro`, `sq` |
+
+TinyASR needs one explicit language; `auto` is not supported. Sayso
+uses the bundled helper and downloads only the selected pack and Silero VAD on the
 first recording request. It verifies their size
 and SHA-256 before publishing them to
 `%LOCALAPPDATA%\Sayso\cache\tinyasr\v1` and checks cached bytes before each job.
@@ -302,9 +318,9 @@ Copy-Item .\config.tinyasr.example.toml $config
 ```
 
 The manifest script hashes the release helper you built. It uses the
-checked-in model and VAD pins; add `--assets-dir C:\path\to\assets` if you
-already have the exact `en-ru-uk.tzf.gz` and `silero_vad.onnx.gz` files.
-Those local files are still checked against the published pins. Set
+checked-in model and VAD pins; add `--assets-dir C:\path\to\assets` to use
+local copies of those files. Missing files still download from Hugging Face,
+and local files are checked against the published pins. Set
 `SAYSO_TINYASR_MANIFEST` only to manifests you trust: the helper hash in an
 override identifies the executable you authorize Sayso to run.
 
@@ -312,7 +328,7 @@ To run the helper directly before launching Sayso, populate the verified
 cache and point it at a short, non-private mono 16 kHz PCM16 WAV:
 
 ```powershell
-$helper, $model, $vad = & $python -c "from voice_input.tinyasr_assets import TinyAsrAssets; print(*TinyAsrAssets.for_model('en-ru-uk').resolve(lambda *_: None, lambda: None), sep='\n')"
+$helper, $model, $vad = & $python -c "from voice_input.asr_assets.tinyasr import TinyAsrAssets; print(*TinyAsrAssets.for_model('en-ru-uk').resolve(lambda *_: None, lambda: None), sep='\n')"
 $wav = "C:\path\to\sample.wav"
 & $helper --model $model --vad $vad --language en --audio $wav
 & $python -m voice_input --config $config
@@ -332,11 +348,45 @@ system default. Choose a device that accepts 16 kHz mono input.
 `max_duration_seconds` is configurable; hitting the limit stops and
 processes the captured audio.
 
-## Cleanup with LM Studio
+## Cleanup providers
+
+Sayso connects to a separately installed server using OpenAI-compatible Chat
+Completions. Select a provider under **Open config → Cleanup**, enable cleanup,
+enter the model ID served by that provider, and provide a system prompt or
+prompt file. Sayso does not install or discover cleanup models. Start the
+server and load or pull the model separately.
+
+| Provider | Default full endpoint |
+| --- | --- |
+| [`lm_studio`](https://lmstudio.ai/docs/developer/openai-api) | `http://127.0.0.1:1234/v1/chat/completions` |
+| [`ollama`](https://docs.ollama.com/api/openai-compatibility) | `http://127.0.0.1:11434/v1/chat/completions` |
+| [`llama_cpp`](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) | `http://127.0.0.1:8080/v1/chat/completions` |
+| [`vllm`](https://docs.vllm.ai/en/v0.22.0/serving/online_serving/openai_compatible_server/) | `http://127.0.0.1:8000/v1/chat/completions` |
+| `custom` | Starts with the LM Studio URL; enter your own full Chat Completions URL. |
+
+Every endpoint is editable: change its hostname or IP, port and path to match
+your server. When editing TOML directly, an explicit `endpoint` overrides the
+provider default; update or remove it when changing providers. A non-loopback
+address requires the explicit **Allow remote
+endpoint** setting, including a server on your LAN. Remote endpoints receive
+the transcript; use HTTPS for remote servers and credentials. Authentication,
+temperature, timeout, prompts and model ID are configurable for every provider.
+Changing provider in the editor starts with a fresh connection and clears the
+previous model, credentials and remote permission; switching back before saving
+restores that provider's draft.
+
+`custom` supports services implementing the OpenAI Chat Completions request and
+response format; it does not translate arbitrary native APIs. Existing
+`provider = "openai"` configs continue to work unchanged: `openai` is the
+legacy generic OpenAI-compatible provider and retains its LM Studio default
+endpoint, not the OpenAI cloud endpoint. Use `custom` and the appropriate URL
+for other compatible services.
+
+### LM Studio example
 
 1. Import or download your cleanup model in LM Studio and load it. Start
    the local server in the **Developer** tab on port `1234`, bound to
-   loopback. The app defaults to `http://127.0.0.1:1234/v1/chat/completions`.
+   loopback. Select `lm_studio` or keep the existing `openai` preset.
 2. Set `[cleanup].enabled = true` and use the model ID reported by
    `curl http://127.0.0.1:1234/v1/models` (`curl.exe` in PowerShell). If
    LM Studio requires a token, set `auth_mode = "bearer"` and
@@ -367,7 +417,7 @@ server-specific thinking flag.
 
 ### Endpoint and authentication
 
-The `openai` adapter sends the system prompt as a system message and the
+The shared Chat Completions adapter sends the system prompt as a system message and the
 transcript as a user message. A nonempty `user_prefix` is put on a separate
 line before the transcript. Use either `system_prompt` or
 `system_prompt_file`; relative prompt file paths start at the config
@@ -387,7 +437,7 @@ version in the `api-version` query parameter. The example uses
 ```toml
 [cleanup]
 enabled = true
-provider = "openai"
+provider = "custom"
 model = "my-deployment"
 endpoint = "https://my-resource.openai.azure.com/openai/deployments/my-deployment/chat/completions?api-version=2024-10-21"
 auth_mode = "api-key"

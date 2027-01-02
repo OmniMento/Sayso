@@ -6,7 +6,7 @@ import tkinter as tk
 from typing import Callable
 
 
-ASSETS = Path(__file__).resolve().parents[1] / "assets"
+ASSETS = Path(__file__).resolve().parents[2] / "assets"
 BACKGROUND = "#130d22"
 PANEL = "#201634"
 BORDER = "#403057"
@@ -169,7 +169,7 @@ class ProgressTrack:
             self.task = None
 
 
-def scroll_track(parent, editor):
+def scroll_track(parent, editor, *, auto_hide=False):
     track = surface(parent, width=12, background=PANEL, cursor="hand2")
     first, last = 0.0, 1.0
     grab_offset = 0.0
@@ -186,6 +186,11 @@ def scroll_track(parent, editor):
         nonlocal first, last
         first, last = float(start), float(end)
         paint()
+        if auto_hide and editor.winfo_manager() == "pack":
+            if first <= 0 and last >= 1:
+                track.pack_forget()
+            elif not track.winfo_manager():
+                track.pack(side="right", fill="y", before=editor)
 
     def drag(event):
         editor.yview_moveto(event.y / track.winfo_height() - grab_offset)

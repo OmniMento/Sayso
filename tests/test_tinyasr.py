@@ -9,9 +9,13 @@ from threading import Event, Thread
 
 import pytest
 
-from voice_input import adapters, tinyasr_assets
+from voice_input import adapters
+from voice_input.asr_assets import tinyasr as tinyasr_assets
+from voice_input.asr_assets.manifest import MANIFEST
 from voice_input.adapters import Cancelled, ModelSetupStage, TinyAsrAdapter, WorkError
 from voice_input.config import TinyAsrConfig
+from voice_input.schemas.assets import DownloadPin, TinyManifest
+from voice_input.schemas.config import TINYASR_LANGUAGES
 
 
 FILES = {
@@ -19,6 +23,65 @@ FILES = {
     "/pack": b"test model pack",
     "/vad": b"test VAD",
 }
+
+
+@pytest.mark.parametrize("change", [
+    {"size": True}, {"size": 0}, {"size": 129 * 1024 * 1024},
+    {"sha256": "invalid"}, {"url": "http://example.com/model"},
+    {"url": "https://user:password@example.com/model"}, {"unexpected": "field"},
+])
+def test_untrusted_tinyasr_asset_is_rejected(change):
+    entry = {"size": 1, "sha256": "a" * 64, "url": "https://example.com/model"}
+    entry.update(change)
+    with pytest.raises(tinyasr_assets.AssetError):
+        tinyasr_assets.parse_asset("model.tzf.gz", entry, False)
+
+
+def test_local_manifest_tool_uses_relocated_pins(tmp_path):
+    helper = tmp_path / "helper.exe"
+    helper.write_bytes(b"test helper")
+    output = tmp_path / "manifest.json"
+    script = Path(__file__).resolve().parents[1] / "tools" / "sayso-tinyasr" / "local-manifest.py"
+    subprocess.run([sys.executable, str(script), "--helper", str(helper), "--output", str(output)],
+                   check=True, capture_output=True)
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert data["helpers"]["windows-x86_64"]["sha256"] == hashlib.sha256(b"test helper").hexdigest()
+    assert data["models"]["en-ru-uk"]["url"].startswith("https://")
+
+
+def test_model_pins_and_supported_languages_stay_in_sync():
+    assert set(MANIFEST.models) == set(TINYASR_LANGUAGES)
+    for name, pin in MANIFEST.models.items():
+        asset = tinyasr_assets.parse_asset(
+            f"{name}.tzf.gz", {"url": pin.url, "size": pin.size, "sha256": pin.sha256}, False,
+        )
+        assert asset.source.host == "huggingface.co"
+        assert f"/{name}.tzf.gz" in asset.source.path
+        assert TINYASR_LANGUAGES[name]
+
+
+def test_local_manifest_accepts_only_some_model_files(tmp_path):
+    helper = tmp_path / "helper.exe"
+    helper.write_bytes(b"test helper")
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "en-ru-uk.tzf.gz").write_bytes(b"local model")
+    (assets / "silero_vad.onnx.gz").write_bytes(b"local vad")
+    output = tmp_path / "manifest.json"
+    script = Path(__file__).resolve().parents[1] / "tools" / "sayso-tinyasr" / "local-manifest.py"
+    subprocess.run([sys.executable, str(script), "--helper", str(helper), "--output", str(output),
+                    "--assets-dir", str(assets)], check=True, capture_output=True)
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert data["models"]["en-ru-uk"]["path"] == str((assets / "en-ru-uk.tzf.gz").resolve())
+    assert data["vad"]["path"] == str((assets / "silero_vad.onnx.gz").resolve())
+    assert data["models"]["fr-de"]["url"].startswith("https://")
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_relocated_tinyasr_helper_path(monkeypatch, frozen):
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    folder = "tinyasr" if frozen else "tools/sayso-tinyasr/target/release"
+    assert tinyasr_assets.bundled_helper() == Path(__file__).resolve().parents[1] / folder / "sayso-tinyasr.exe"
 
 
 @contextmanager
@@ -107,11 +170,11 @@ def test_bundled_helper_and_selected_models_work_without_manifest_override(tmp_p
     with serve_assets(FILES, requests) as base:
         def entry(name):
             data = FILES[name]
-            return {"url": base + name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            return DownloadPin(base + name, hashlib.sha256(data).hexdigest(), len(data))
         monkeypatch.setattr(tinyasr_assets, "validate_url", lambda *_: None)
-        monkeypatch.setattr(tinyasr_assets, "MANIFEST", {
-            "version": 1, "helpers": {}, "models": {"en-ru-uk": entry("/pack")}, "vad": entry("/vad"),
-        })
+        monkeypatch.setattr(tinyasr_assets, "MANIFEST", TinyManifest(
+            1, {}, {"en-ru-uk": entry("/pack")}, entry("/vad"),
+        ))
         asr = TinyAsrAdapter(TinyAsrConfig("en-ru-uk", "en", 5))
         asr.prepare()
     assert requests == ["/pack", "/vad"]

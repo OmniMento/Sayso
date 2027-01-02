@@ -7,14 +7,14 @@ import tkinter as tk
 from tkinter import messagebox
 from typing import Callable
 
-from .desktop_art import (
+from .art import (
     AMBER, BACKGROUND, BORDER, FONT, LAVENDER, MINT, MUTED, PANEL, TEXT,
     CanvasButton, brand, scroll_track,
 )
-from .history import HistoryEntry, TranscriptHistory
+from ..history import HistoryEntry, TranscriptHistory
 
 if sys.platform == "win32":
-    from .windows_focus import activate_window
+    from ..windows.focus import activate_window
 
 
 class HistoryWindow:

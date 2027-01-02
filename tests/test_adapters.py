@@ -144,6 +144,36 @@ def test_s1_prompt_and_query_are_sent_as_chat_messages(monkeypatch, source):
     assert asyncio.run(OpenAICleanup(settings, httpx.MockTransport(reply)).clean("my\ntext")) == ""
 
 
+@pytest.mark.parametrize(("provider", "url"), [
+    ("lm_studio", "http://127.0.0.1:1234/v1/chat/completions"),
+    ("ollama", "http://127.0.0.1:11434/v1/chat/completions"),
+    ("llama_cpp", "http://127.0.0.1:8080/v1/chat/completions"),
+    ("vllm", "http://127.0.0.1:8000/v1/chat/completions"),
+    ("custom", "https://cleanup.example.test/chat?version=1"),
+])
+def test_cleanup_presets_send_compatible_chat_requests(tmp_path, provider, url):
+    path = tmp_path / "config.toml"
+    extra = f'endpoint = "{url}"\nallow_remote = true\n' if provider == "custom" else ""
+    path.write_text(f'[cleanup]\nprovider = "{provider}"\nmodel = "my-model"\n'
+                    f'system_prompt = "Clean."\n{extra}', encoding="utf-8")
+    settings = load_config(path).cleanup
+
+    def reply(request):
+        assert str(request.url) == url
+        assert request.method == "POST" and "Authorization" not in request.headers
+        assert json.loads(request.content) == {
+            "model": "my-model", "temperature": 0,
+            "messages": [
+                {"role": "system", "content": "Clean."},
+                {"role": "user", "content": "Raw text."},
+            ],
+        }
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Clean text."},
+                                                       "finish_reason": "stop"}]})
+
+    assert asyncio.run(OpenAICleanup(settings, httpx.MockTransport(reply)).clean("Raw text.")) == "Clean text."
+
+
 def test_redirect_is_not_followed_or_reported_with_body(monkeypatch):
     settings = load_config(ROOT / "config.qwen.example.toml").cleanup
     monkeypatch.setenv("TEST_API_KEY", "env-placeholder")
@@ -159,3 +189,18 @@ def test_redirect_is_not_followed_or_reported_with_body(monkeypatch):
     with pytest.raises(WorkError, match="HTTP 307") as error:
         asyncio.run(OpenAICleanup(settings, httpx.MockTransport(redirect)).clean("Text to clean."))
     assert "private redirect body" not in str(error.value)
+
+
+@pytest.mark.parametrize(("payload", "message"), [
+    ({}, "invalid chat-completions"),
+    ({"choices": []}, "invalid chat-completions"),
+    ({"choices": [{"message": {}}]}, "invalid chat-completions"),
+    ({"choices": [{"message": {"content": None}}]}, "no text content"),
+    ({"choices": [{"message": {"content": ["unsupported"]}}]}, "no text content"),
+    ({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}, "complete result"),
+])
+def test_cleanup_validates_external_chat_response(payload, message):
+    settings = load_config(ROOT / "config.qwen.example.toml").cleanup
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
+    with pytest.raises(WorkError, match=message):
+        asyncio.run(OpenAICleanup(settings, transport).clean("test transcript"))

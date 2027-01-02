@@ -3,7 +3,8 @@ import sys
 from types import SimpleNamespace
 
 from voice_input import __main__ as cli
-from voice_input import desktop_instance, windows_portable
+from voice_input import desktop_instance
+from voice_input.windows import portable as windows_portable
 
 
 def test_portable_desktop_creates_config_and_preserves_user_edits(tmp_path, monkeypatch):

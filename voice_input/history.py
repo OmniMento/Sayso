@@ -1,13 +1,14 @@
 """Local archive of completed desktop transcripts."""
 
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sqlite3
 import sys
 from typing import Iterator
+
+from .schemas.history import HistoryEntry
 
 
 HISTORY_BYTES = 10_000_000
@@ -21,13 +22,6 @@ def history_path() -> Path:
     else:
         folder = Path.home() / ".local" / "state" / "sayso"
     return folder / "history.sqlite3"
-
-
-@dataclass(frozen=True)
-class HistoryEntry:
-    id: int
-    created_at: datetime
-    preview: str
 
 
 class TranscriptHistory:

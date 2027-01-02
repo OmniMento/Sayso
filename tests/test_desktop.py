@@ -212,11 +212,35 @@ def desktop_app(monkeypatch, tmp_path):
 def test_open_config_uses_current_launch_path(desktop_app, monkeypatch):
     view, _ = desktop_app
     view.config_path.write_text('[cleanup]\nenabled = false\n', encoding="utf-8")
-    calls = []
-    monkeypatch.setattr(desktop.subprocess, "Popen", lambda argv, **_: calls.append(argv))
+    opened = []
+    shown = []
+
+    def create_window(root, document, close, restart):
+        opened.append((root, document.path, close, restart))
+        return SimpleNamespace(show=lambda: shown.append(True), window=SimpleNamespace(destroy=lambda: None))
+
+    monkeypatch.setattr(desktop, "ConfigWindow", create_window)
     assert view.root.invoke_button("Open config")
-    assert len(calls) == 1 and calls[0][-1] == str(view.config_path)
+    assert view.root.invoke_button("Open config")
+    assert len(opened) == 1 and opened[0][:2] == (view.root, view.config_path.resolve())
+    assert opened[0][3] == view.restart
+    assert shown == [True, True]
+    opened[0][2]()
+    assert view.config_window is None
     assert view.controller.state is State.IDLE
+
+
+@pytest.mark.parametrize("action", ["restart", "quit"])
+def test_restart_and_quit_protect_unsaved_config(desktop_app, monkeypatch, action):
+    view, _ = desktop_app
+    calls = []
+    monkeypatch.setattr(view.root, "quit", lambda: calls.append("quit"), raising=False)
+    view.config_window = SimpleNamespace(confirm_discard=lambda: False)
+    getattr(view, action)()
+    assert not calls and not view.restart_requested
+    view.config_window.confirm_discard = lambda: True
+    getattr(view, action)()
+    assert calls == ["quit"]
 
 
 def test_restart_button_requests_restart_when_idle(desktop_app, monkeypatch):
@@ -242,6 +266,18 @@ def test_restart_protects_in_progress_dictation(desktop_app, monkeypatch, state)
     monkeypatch.setattr(desktop.messagebox, "askyesno", lambda *a, **kw: True)
     assert view.root.invoke_button("Restart")
     assert view.restart_requested and quit_calls == [True]
+
+
+def test_restart_confirmation_uses_open_config_window(desktop_app, monkeypatch):
+    view, _ = desktop_app
+    view.controller.state = State.REVIEW
+    config_window = SimpleNamespace(window=object(), confirm_discard=lambda: True)
+    view.config_window = config_window
+    prompts = []
+    monkeypatch.setattr(desktop.messagebox, "askyesno", lambda *a, **kw: prompts.append(kw) or False)
+    assert view.restart() is False
+    assert prompts[0]["parent"] is config_window.window
+    assert not view.restart_requested
 
 
 def test_restart_available_after_config_error(desktop_app, tmp_path, monkeypatch):
@@ -272,7 +308,7 @@ def test_restart_cancels_and_finishes_update_download_before_returning(tmp_path,
     controller = SimpleNamespace(shutdown=lambda: calls.append(("shutdown", cancel.is_set())))
     view = SimpleNamespace(
         controller=controller, restart_requested=True, set_shortcuts=lambda *_: None,
-        open_history=lambda: None, restart=lambda: None,
+        open_history=lambda: None, open_config=lambda: None, restart=lambda: None, quit=lambda: None,
     )
     monkeypatch.setattr(desktop, "create_main_window", lambda: root)
     monkeypatch.setattr(desktop, "DesktopView", lambda *a, **kw: view)
@@ -284,7 +320,9 @@ def test_restart_cancels_and_finishes_update_download_before_returning(tmp_path,
     monkeypatch.setattr(root, "deiconify", lambda: None, raising=False)
     monkeypatch.setattr(root, "mainloop", lambda: None, raising=False)
     if desktop.sys.platform == "win32":
-        monkeypatch.setattr(desktop, "WindowsTray", lambda *a: SimpleNamespace(close=lambda: None))
+        monkeypatch.setattr(desktop, "WindowsTray", lambda *a: SimpleNamespace(
+            icon_registered=True, close=lambda: None,
+        ))
     config = SimpleNamespace(
         audio=None, asr=None,
         cleanup=SimpleNamespace(enabled=False), hotkeys=SimpleNamespace(enabled=False), auto_update=False,
@@ -314,7 +352,9 @@ def test_incompatible_asr_opens_main_window_without_starting_recording(desktop_a
     monkeypatch.setattr(desktop, "start_listener", lambda *_: pytest.fail("Invalid config started hotkeys"))
     monkeypatch.setattr(desktop.sys, "argv", ["voice_input", "--config", str(config)])
     opened = []
-    monkeypatch.setattr(desktop.subprocess, "Popen", lambda argv, **_: opened.append(argv[-1]))
+    monkeypatch.setattr(desktop, "ConfigWindow", lambda _root, document, _close, _restart: SimpleNamespace(
+        show=lambda: opened.append(document.path),
+    ))
     views = []
 
     def create_view(root, pipeline, history, **kwargs):
@@ -335,7 +375,7 @@ def test_incompatible_asr_opens_main_window_without_starting_recording(desktop_a
     monkeypatch.setattr(root, "quit", lambda: None, raising=False)
     monkeypatch.setattr(root, "deiconify", lambda: None, raising=False)
     assert cli.main() == 1
-    assert opened == [str(config)] and root.destroyed
+    assert opened == [config.resolve()] and root.destroyed
 
 
 @pytest.fixture

@@ -1,8 +1,6 @@
 """Stage GitHub releases and hand checked packages to Velopack."""
 
-from dataclasses import dataclass
 from hashlib import file_digest, sha256
-import json
 from pathlib import Path
 import re
 import sys
@@ -13,7 +11,11 @@ from typing import Callable
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import httpx
+from pydantic import ValidationError
 import velopack
+
+from ..schemas.external import ReleaseFeedInput
+from ..schemas.updates import Release, ReleaseAsset
 
 APP_ID = "OmniMento.Sayso"
 RELEASES = "https://github.com/OmniMento/Sayso/releases"
@@ -26,16 +28,6 @@ MAX_PACKAGE = 2 * 1024**3
 REQUIRE_SIGNED_FEED = False
 DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 UPDATE_ERRORS = (httpx.HTTPError, InvalidSignature, OSError, RuntimeError, ValueError)
-
-
-@dataclass(frozen=True)
-class Release:
-    version: str
-    filename: str
-    digest: str
-    size: int
-    feed: bytes
-    signature: bytes | None
 
 
 def check_download_origin(request: httpx.Request) -> None:
@@ -64,28 +56,26 @@ def read_metadata(client: httpx.Client, url: str, limit: int) -> bytes:
     return bytes(data)
 
 
-def release_asset(feed: bytes, signature: bytes) -> tuple[str, str, str, int]:
+def release_asset(feed: bytes, signature: bytes) -> ReleaseAsset:
     Ed25519PublicKey.from_public_bytes(PUBLIC_KEY).verify(signature, feed)
     return parse_asset(feed)
 
 
-def parse_asset(feed: bytes) -> tuple[str, str, str, int]:
+def parse_asset(feed: bytes) -> ReleaseAsset:
     try:
-        asset, = json.loads(feed)["Assets"]
-        version, filename, digest, size = (
-            asset["Version"], asset["FileName"], asset["SHA256"], asset["Size"],
-        )
+        asset = ReleaseFeedInput.model_validate_json(feed).assets[0]
+        version, filename, digest, size = asset.version, asset.filename, asset.digest, asset.size
         if (
             not re.fullmatch(VERSION, version, flags=re.ASCII)
-            or asset["PackageId"] != APP_ID or asset["Type"] != "Full"
+            or asset.package_id != APP_ID or asset.kind != "Full"
             or filename != f"{APP_ID}-{version}-full.nupkg"
             or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)
             or type(size) is not int or not 0 < size <= MAX_PACKAGE
         ):
             raise ValueError("Unexpected release asset")
-    except (KeyError, TypeError) as exc:
+    except ValidationError as exc:
         raise ValueError("Invalid release feed") from exc
-    return version, filename, digest.lower(), size
+    return ReleaseAsset(version, filename, digest.lower(), size)
 
 
 def version_parts(version: str) -> tuple[int, ...]:
@@ -111,8 +101,8 @@ def check_update(installed: str) -> Release | None:
             feed = read_metadata(client, f"{url}/{FEED}", 65536)
             signature = read_metadata(client, f"{url}/{SIGNATURE}", 64) if REQUIRE_SIGNED_FEED else None
             asset = release_asset(feed, signature) if signature is not None else parse_asset(feed)
-            if version_parts(asset[0]) > version_parts(installed):
-                return Release(*asset, feed, signature)
+            if version_parts(asset.version) > version_parts(installed):
+                return Release(asset.version, asset.filename, asset.digest, asset.size, feed, signature)
     except UPDATE_ERRORS:
         # A missing or inaccessible feed must not interfere with dictation.
         pass
@@ -171,21 +161,21 @@ def apply_staged(folder: Path, installed: str, *, automatic: bool, version_to_ap
     """Schedule a restart only after rechecking the local package and update policy."""
     try:
         feed = (folder / FEED).read_bytes()
-        version, filename, digest, size = (
+        asset = (
             release_asset(feed, (folder / SIGNATURE).read_bytes()) if REQUIRE_SIGNED_FEED else parse_asset(feed)
         )
-        package = folder / filename
-        if version_parts(version) <= version_parts(installed):
+        package = folder / asset.filename
+        if version_parts(asset.version) <= version_parts(installed):
             remove_staged(folder, package)
             return False
-        if not (automatic or version == version_to_apply) or package.stat().st_size != size:
+        if not (automatic or asset.version == version_to_apply) or package.stat().st_size != asset.size:
             return False
         with package.open("rb") as stream:
-            if file_digest(stream, "sha256").hexdigest() != digest:
+            if file_digest(stream, "sha256").hexdigest() != asset.digest:
                 return False
         manager = velopack.UpdateManager(str(folder))
         update = manager.check_for_updates()
-        if update is None or update.TargetFullRelease.Version != version:
+        if update is None or update.TargetFullRelease.Version != asset.version:
             return False
         manager.download_updates(update)
         # Velopack has its own copy. Consume the staged update so a failed restart

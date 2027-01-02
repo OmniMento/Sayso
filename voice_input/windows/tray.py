@@ -10,8 +10,8 @@ import win32api
 import win32con as win
 import win32gui as gui
 
-from .version import version_label
-from .windows_focus import activate_window
+from ..version import version_label
+from .focus import activate_window
 
 
 LOGGER = logging.getLogger(__name__)
@@ -19,14 +19,20 @@ MENU_OPEN = 1
 MENU_QUIT = 2
 MENU_RESTART = 3
 MENU_HISTORY = 4
+MENU_CONFIG = 5
 TRAY_MESSAGE = win.WM_APP + 1
 
 
 class WindowsTray:
-    def __init__(self, root: tk.Tk, icon: Path, open_history: Callable[[], None], restart: Callable[[], None]):
+    def __init__(
+        self, root: tk.Tk, icon: Path, open_history: Callable[[], None], open_config: Callable[[], None],
+        restart: Callable[[], None], quit: Callable[[], None],
+    ):
         self.root = root
         self.open_history = open_history
+        self.open_config = open_config
         self.restart = restart
+        self.quit = quit
         self.window = 0
         self.icon = 0
         self.icon_registered = False
@@ -78,11 +84,13 @@ class WindowsTray:
             self.root.lift()
             activate_window(self.root.winfo_id())
         elif command == MENU_QUIT:
-            self.root.quit()
+            self.quit()
         elif command == MENU_RESTART:
             self.restart()
         elif command == MENU_HISTORY:
             self.open_history()
+        elif command == MENU_CONFIG:
+            self.open_config()
 
     def _on_tray_message(self, window: int, _message: int, _icon_id: int, event: int) -> int:
         if event == win.WM_LBUTTONUP:
@@ -96,6 +104,7 @@ class WindowsTray:
         try:
             gui.AppendMenu(menu, win.MF_STRING, MENU_OPEN, f"Open Sayso — {version_label()}")
             gui.AppendMenu(menu, win.MF_STRING, MENU_HISTORY, "History")
+            gui.AppendMenu(menu, win.MF_STRING, MENU_CONFIG, "Open config")
             gui.AppendMenu(menu, win.MF_SEPARATOR, 0, "")
             gui.AppendMenu(menu, win.MF_STRING, MENU_RESTART, "Restart Sayso")
             gui.AppendMenu(menu, win.MF_STRING, MENU_QUIT, "Quit Sayso")

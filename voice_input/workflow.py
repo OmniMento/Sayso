@@ -2,30 +2,17 @@
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
-from enum import Enum, auto
 from pathlib import Path
-from queue import SimpleQueue
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Callable, Protocol
-from uuid import UUID, uuid4
 
 from .adapters import (
     Cancelled, ModelSetupProgress, PreparableAsr, TextCleanup, WorkError, check_cancelled,
     clean_until_cancelled,
 )
 from .config import ConfigError
-
-
-class State(Enum):
-    CONFIG_ERROR = auto()
-    LOADING = auto()
-    IDLE = auto()
-    RECORDING = auto()
-    TRANSCRIBING = auto()
-    CLEANING = auto()
-    REVIEW = auto()
+from .schemas.workflow import EventQueue, Finished, Hotkey, Job, Prepared, Progress, SetupProgress, State
 
 
 PROCESSING_MESSAGES = {
@@ -34,54 +21,11 @@ PROCESSING_MESSAGES = {
 }
 
 
-class Hotkey(Enum):
-    TOGGLE = auto()
-    START = auto()
-    STOP = auto()
-    ABORT = auto()
-
-
 class View(Protocol):
     def status(self, state: State, message: str) -> None: ...
     def model_setup(self, progress: ModelSetupProgress) -> None: ...
     def open_review(self, text: str, *, cleanup_failed: bool = False) -> None: ...
     def close_review(self) -> None: ...
-
-
-@dataclass
-class Job:
-    id: UUID = field(default_factory=uuid4)
-    stop: Event = field(default_factory=Event)
-    cancel: Event = field(default_factory=Event)
-
-
-@dataclass(frozen=True)
-class Progress:
-    job_id: UUID
-    state: State
-
-
-@dataclass(frozen=True)
-class Finished:
-    job_id: UUID
-    text: str = ""
-    error: str | None = None
-    cleanup_failed: bool = False
-
-
-@dataclass(frozen=True)
-class Prepared:
-    job_id: UUID
-    error: str | None = None
-
-
-@dataclass(frozen=True)
-class SetupProgress:
-    job_id: UUID
-    progress: ModelSetupProgress
-
-
-EventQueue = SimpleQueue[Progress | Finished | Prepared | Hotkey | SetupProgress]
 
 
 class Pipeline:

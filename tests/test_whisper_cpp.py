@@ -7,9 +7,11 @@ from threading import Event
 import httpx
 import pytest
 
-from voice_input import adapters, whisper_assets
+from voice_input import adapters
+from voice_input.asr_assets import whisper as whisper_assets
 from voice_input.adapters import Cancelled, ModelSetupStage, WhisperCppAdapter, WorkError
 from voice_input.config import WhisperCppConfig
+from voice_input.schemas.assets import DownloadPin, ModelPin
 
 
 DATA = b"verified whisper model"
@@ -18,9 +20,10 @@ HTTP_CLIENT = httpx.Client
 
 @pytest.fixture
 def download(tmp_path, monkeypatch):
-    monkeypatch.setitem(whisper_assets.MODELS, "test", (len(DATA), hashlib.sha256(DATA).hexdigest()))
-    monkeypatch.setattr(whisper_assets, "VAD", (
-        "vad.bin", len(DATA), hashlib.sha256(DATA).hexdigest(), "https://example.test/vad",
+    monkeypatch.setitem(whisper_assets.MODELS, "test", ModelPin(len(DATA), hashlib.sha256(DATA).hexdigest()))
+    monkeypatch.setattr(whisper_assets, "VAD_FILENAME", "vad.bin")
+    monkeypatch.setattr(whisper_assets, "VAD", DownloadPin(
+        "https://example.test/vad", hashlib.sha256(DATA).hexdigest(), len(DATA),
     ))
     monkeypatch.setattr(adapters, "bundled_executable", lambda: tmp_path / "whisper-cli.exe")
     requests = []
@@ -140,3 +143,13 @@ def test_bundled_executable_missing_prevents_download(download, tmp_path, monkey
     with pytest.raises(WorkError, match="missing"):
         asr.prepare()
     assert not requests and not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_relocated_whisper_executable_path(monkeypatch, frozen):
+    monkeypatch.setattr(whisper_assets.sys, "platform", "win32")
+    monkeypatch.setattr(whisper_assets.sys, "frozen", frozen, raising=False)
+    monkeypatch.setattr(whisper_assets.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(Path, "is_file", lambda _: True)
+    folder = "whisper" if frozen else "build/whisper-b5907"
+    assert whisper_assets.bundled_executable() == Path(__file__).resolve().parents[1] / folder / "whisper-cli.exe"

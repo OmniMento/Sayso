@@ -25,7 +25,7 @@ def launch_desktop(config_path: Path | None, *, portable: bool) -> bool:
             return True
         default_config = Path("config.toml")
         if portable:
-            from .windows_portable import create_default_config, register_autostart, user_config_path
+            from .windows.portable import create_default_config, register_autostart, user_config_path
 
             default_config = user_config_path()
             create_default_config(default_config)

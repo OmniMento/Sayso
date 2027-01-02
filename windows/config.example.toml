@@ -42,8 +42,8 @@ timeout_seconds = 180
 [cleanup]
 # Change enabled to true and uncomment the settings for your backend.
 enabled = false
-# provider = "openai" # OpenAI-compatible API.
-# endpoint = "http://127.0.0.1:1234/v1/chat/completions"
+# provider = "lm_studio" # Also: ollama, llama_cpp, vllm, custom.
+# endpoint = "http://127.0.0.1:1234/v1/chat/completions" # Full URL; change host or port as needed.
 # model = "your-model-id"
 # system_prompt = "Clean up the dictated text. Preserve its language and meaning. Return only the edited text."
 # auth_mode = "none" # Also supports "bearer" or "api-key".

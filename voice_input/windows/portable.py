@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from .config import ConfigError
+from ..config import ConfigError
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -22,7 +22,7 @@ def user_config_path() -> Path:
 def create_default_config(path: Path) -> None:
     if path.exists():
         return
-    template = Path(__file__).resolve().parents[1] / "windows" / "config.example.toml"
+    template = Path(__file__).resolve().parents[2] / "windows" / "config.example.toml"
     try:
         contents = template.read_bytes()
         path.parent.mkdir(parents=True, exist_ok=True)

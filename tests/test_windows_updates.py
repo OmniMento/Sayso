@@ -1,5 +1,7 @@
 from hashlib import sha256
 import json
+from pathlib import Path
+import runpy
 from threading import Event
 from types import SimpleNamespace
 
@@ -11,7 +13,52 @@ pytest.importorskip("cryptography")
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from voice_input import windows_updates as updates
+from voice_input.windows import updates
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("Size", True), ("Size", "12"), ("Size", 0),
+    ("SHA256", "not-a-checksum"), ("Version", "../bad"),
+    ("FileName", "../package"), ("PackageId", "other"), ("Type", "Delta"),
+])
+def test_untrusted_release_fields_are_rejected(key, value):
+    asset = {
+        "PackageId": updates.APP_ID, "Version": "0.2.0", "Type": "Full",
+        "FileName": f"{updates.APP_ID}-0.2.0-full.nupkg", "SHA256": "a" * 64, "Size": 12,
+    }
+    asset[key] = value
+    with pytest.raises(ValueError):
+        updates.parse_asset(json.dumps({"Assets": [asset]}).encode())
+
+
+@pytest.mark.parametrize("body", [b"not json", b'{"Assets":[]}', b'{"Assets":[{},{}]}'])
+def test_invalid_release_feed_shape_is_rejected(body):
+    with pytest.raises(ValueError):
+        updates.parse_asset(body)
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_release_signing_checks_the_typed_asset(tmp_path, monkeypatch, matching):
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(updates, "PUBLIC_KEY", key.public_key().public_bytes_raw())
+    monkeypatch.setenv("UPDATE_SIGNING_KEY", key.private_bytes_raw().hex())
+    package = b"release"
+    filename = f"{updates.APP_ID}-0.2.0-full.nupkg"
+    (tmp_path / filename).write_bytes(package)
+    feed = json.dumps({"Assets": [{
+        "PackageId": updates.APP_ID, "Version": "0.2.0", "Type": "Full",
+        "FileName": filename, "SHA256": sha256(package).hexdigest(), "Size": len(package),
+    }]}).encode()
+    (tmp_path / updates.FEED).write_bytes(feed)
+    script = Path(__file__).resolve().parents[1] / "windows" / "sign-release-feed.py"
+    sign = runpy.run_path(str(script))["sign_release"]
+    if matching:
+        sign(tmp_path, "0.2.0")
+        key.public_key().verify((tmp_path / updates.SIGNATURE).read_bytes(), feed)
+    else:
+        with pytest.raises(ValueError, match="does not match"):
+            sign(tmp_path, "0.3.0")
+        assert not (tmp_path / updates.SIGNATURE).exists()
 
 
 @pytest.mark.parametrize(("signed", "failure"), [

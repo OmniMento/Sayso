@@ -8,7 +8,7 @@ from voice_input.config import WhisperCliConfig
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows notification area")
 def test_native_tray_menu(monkeypatch):
-    from voice_input import windows_tray as tray
+    from voice_input.windows import tray
 
     entries = []
     append_menu = tray.gui.AppendMenu
@@ -27,12 +27,14 @@ def test_native_tray_menu(monkeypatch):
     monkeypatch.setattr(tray.gui, "PostMessage", lambda *_: None)
     assert tray.WindowsTray._show_menu(SimpleNamespace(), 0) == 0
     assert (tray.MENU_HISTORY, "History") in entries
+    assert (tray.MENU_CONFIG, "Open config") in entries
+    assert entries.index((tray.MENU_CONFIG, "Open config")) == entries.index((tray.MENU_HISTORY, "History")) + 1
     assert (tray.MENU_RESTART, "Restart Sayso") in entries
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows notification area")
 def test_restart_tray_command_dispatches_restart():
-    from voice_input import windows_tray
+    from voice_input.windows import tray as windows_tray
 
     calls = []
     tray = SimpleNamespace(command=windows_tray.MENU_RESTART, restart=lambda: calls.append("restart"))
@@ -41,21 +43,26 @@ def test_restart_tray_command_dispatches_restart():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows notification area")
-@pytest.mark.parametrize("icon_registered", [True, False])
+@pytest.mark.parametrize("tray_status", ["registered", "unregistered", "error"])
 @pytest.mark.parametrize("action", ["quit", "restart"])
-def test_main_window_close_and_tray_actions(monkeypatch, tmp_path, icon_registered, action):
-    from voice_input import desktop, windows_tray
+def test_main_window_close_and_tray_actions(monkeypatch, tmp_path, tray_status, action):
+    from voice_input import desktop
+    from voice_input.windows import tray as windows_tray
+
+    icon_registered = tray_status == "registered"
 
     class Root:
         withdrawn = False
         quit_called = False
         destroyed = False
+        show_count = 0
 
         def withdraw(self):
             self.withdrawn = True
 
         def deiconify(self):
             self.withdrawn = False
+            self.show_count += 1
 
         def quit(self):
             self.quit_called = True
@@ -71,6 +78,8 @@ def test_main_window_close_and_tray_actions(monkeypatch, tmp_path, icon_register
             self.drain = callback
 
         def mainloop(self):
+            assert self.withdrawn is icon_registered
+            assert self.show_count == (0 if icon_registered else 1)
             if icon_registered:
                 self.tray._on_tray_message(0, 0, 0, windows_tray.win.WM_LBUTTONUP)
                 self.drain()
@@ -83,6 +92,11 @@ def test_main_window_close_and_tray_actions(monkeypatch, tmp_path, icon_register
                 self.tray._on_tray_message(0, 0, 0, windows_tray.win.WM_RBUTTONUP)
                 self.drain()
                 assert history_opened == [True]
+                assert self.withdrawn
+                self.tray.next_command = windows_tray.MENU_CONFIG
+                self.tray._on_tray_message(0, 0, 0, windows_tray.win.WM_RBUTTONUP)
+                self.drain()
+                assert config_opened == [True]
                 assert self.withdrawn
                 self.tray._on_tray_message(0, 0, 0, windows_tray.win.WM_LBUTTONUP)
                 self.drain()
@@ -104,13 +118,17 @@ def test_main_window_close_and_tray_actions(monkeypatch, tmp_path, icon_register
             return 1
 
     class Tray(windows_tray.WindowsTray):
-        def __init__(self, root, _icon, open_history, restart):
+        def __init__(self, root, _icon, open_history, open_config, restart, quit):
+            if tray_status == "error":
+                raise OSError("Tray unavailable")
             root.tray = self
             self.root = root
             self.command = 0
             self.icon_registered = icon_registered
             self.open_history = open_history
+            self.open_config = open_config
             self.restart = restart
+            self.quit = quit
 
         def _show_menu(self, _window):
             return self.next_command
@@ -120,9 +138,11 @@ def test_main_window_close_and_tray_actions(monkeypatch, tmp_path, icon_register
 
     root = Root()
     history_opened = []
+    config_opened = []
     controller = SimpleNamespace(shutdown=lambda: None)
     view = SimpleNamespace(
         controller=controller, set_shortcuts=lambda *_: None, open_history=lambda: history_opened.append(True),
+        open_config=lambda: config_opened.append(True), quit=root.quit,
         restart_requested=False,
     )
 

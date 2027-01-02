@@ -2,8 +2,6 @@
 
 import asyncio
 from contextlib import nullcontext
-from dataclasses import dataclass
-from enum import Enum, auto
 import os
 from pathlib import Path
 import re
@@ -16,10 +14,13 @@ from typing import Callable, Protocol, runtime_checkable
 import wave
 
 import httpx
+from pydantic import ValidationError
 
 from .config import AsrConfig, Audio, Cleanup, TinyAsrConfig, WhisperCliConfig, WhisperCppConfig
-from .tinyasr_assets import AssetError, TinyAsrAssets
-from .whisper_assets import WhisperAssetError, bundled_executable, resolve_model, resolve_vad
+from .asr_assets.tinyasr import AssetError, TinyAsrAssets
+from .asr_assets.whisper import WhisperAssetError, bundled_executable, resolve_model, resolve_vad
+from .schemas.workflow import ModelSetupProgress, ModelSetupStage
+from .schemas.external import ChatResponseInput
 
 
 POLL_SECONDS = 0.05
@@ -152,19 +153,6 @@ class WhisperCliAdapter:
             advice="Check [asr].argv, executable permissions and the installed model.",
             transcript_file=settings.transcript_file,
         )
-
-
-class ModelSetupStage(Enum):
-    DOWNLOADING = auto()
-    LOADING = auto()
-
-
-@dataclass(frozen=True)
-class ModelSetupProgress:
-    stage: ModelSetupStage
-    downloaded_bytes: int = 0
-    total_bytes: int | None = None
-    asset_name: str | None = None
 
 
 SetupReporter = Callable[[ModelSetupProgress], None]
@@ -307,16 +295,19 @@ class OpenAICleanup:
             raise WorkError(f"Cleanup returned HTTP {response.status_code}. Check the endpoint, "
                             "model and authentication settings.")
         try:
-            choice = response.json()["choices"][0]
-            content = choice["message"]["content"]
-            finish_reason = choice.get("finish_reason")
-        except (ValueError, KeyError, TypeError, IndexError):
+            choice = ChatResponseInput.model_validate_json(response.content).choices[0]
+        except ValidationError as exc:
+            if any(
+                error["loc"] == ("choices", 0, "message", "content") and error["type"] != "missing"
+                for error in exc.errors(include_url=False, include_context=False, include_input=False)
+            ):
+                raise WorkError("Cleanup returned no text content. Check the model and chat template.") from None
             raise WorkError("Cleanup returned an invalid chat-completions response.") from None
-        if finish_reason in ("length", "content_filter"):
-            raise WorkError(f"Cleanup did not return a complete result ({finish_reason}).")
-        if not isinstance(content, str):
+        if choice.finish_reason in ("length", "content_filter"):
+            raise WorkError(f"Cleanup did not return a complete result ({choice.finish_reason}).")
+        if not isinstance(choice.message.content, str):
             raise WorkError("Cleanup returned no text content. Check the model and chat template.")
-        return content
+        return choice.message.content
 
 
 async def clean_until_cancelled(cleaner: TextCleanup, transcript: str, cancel: Event) -> str:

@@ -13,27 +13,30 @@ from typing import Callable
 import httpx
 import truststore
 
+from ..schemas.assets import DownloadPin, ModelPin
+
 
 REVISION = "5359861c739e955e79d9a303bcbc70fb988958b1"
 # Sizes and SHA-256 values from ggerganov/whisper.cpp's Hugging Face LFS metadata.
 MODELS = {
-    "tiny": (77691713, "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"),
-    "tiny.en": (77704715, "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"),
-    "base": (147951465, "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
-    "base.en": (147964211, "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"),
-    "small": (487601967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"),
-    "small.en": (487614201, "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"),
-    "medium": (1533763059, "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208"),
-    "large-v3-turbo": (1624555275, "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"),
-    "large-v3-turbo-q5_0": (574041195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
-    "large-v3": (3095033483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"),
+    "tiny": ModelPin(77691713, "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"),
+    "tiny.en": ModelPin(77704715, "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"),
+    "base": ModelPin(147951465, "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
+    "base.en": ModelPin(147964211, "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"),
+    "small": ModelPin(487601967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"),
+    "small.en": ModelPin(487614201, "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"),
+    "medium": ModelPin(1533763059, "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208"),
+    "large-v3-turbo": ModelPin(1624555275, "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"),
+    "large-v3-turbo-q5_0": ModelPin(574041195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
+    "large-v3": ModelPin(3095033483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"),
 }
 BLOCK_SIZE = 1024 * 1024
-VAD = (
-    "ggml-silero-v5.1.2.bin", 885098,
-    "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+VAD_FILENAME = "ggml-silero-v5.1.2.bin"
+VAD = DownloadPin(
     "https://huggingface.co/ggml-org/whisper-vad/resolve/"
     "9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin",
+    "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+    885098,
 )
 
 
@@ -45,7 +48,7 @@ def bundled_executable() -> Path:
     if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
         raise WhisperAssetError("Bundled whisper.cpp supports Windows x64. "
                                 "Use whisper_cli with your own executable on this platform.")
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     folder = root / "whisper" if getattr(sys, "frozen", False) else root / "build" / "whisper-b5907"
     path = folder / "whisper-cli.exe"
     if not path.is_file():
@@ -68,17 +71,17 @@ def resolve_model(
     model: str, cache_dir: Path | None, report: Callable[[str, int, int], None],
     check_cancel: Callable[[], None],
 ) -> Path:
-    size, expected = MODELS[model]
+    pin = MODELS[model]
     filename = f"ggml-{model}.bin"
     url = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/{REVISION}/{filename}"
-    return _resolve_asset(filename, size, expected, url, cache_dir, report, check_cancel)
+    return _resolve_asset(filename, pin.size, pin.sha256, url, cache_dir, report, check_cancel)
 
 
 def resolve_vad(
     cache_dir: Path | None, report: Callable[[str, int, int], None],
     check_cancel: Callable[[], None],
 ) -> Path:
-    return _resolve_asset(*VAD, cache_dir, report, check_cancel)
+    return _resolve_asset(VAD_FILENAME, VAD.size, VAD.sha256, VAD.url, cache_dir, report, check_cancel)
 
 
 def _resolve_asset(

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from voice_input import __main__ as cli, adapters
-from voice_input.config import ConfigError, cleanup_endpoint, load_config, save_auto_update
+from voice_input.config import ConfigError, TinyAsrConfig, cleanup_endpoint, load_config, save_auto_update
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +17,8 @@ ASR = '[asr]\nargv = ["whisper", "{audio}"]\n'
 @pytest.mark.parametrize("portable", [False, True])
 @pytest.mark.parametrize("invalid", [False, True])
 def test_restart_relaunches_with_updated_config_after_releasing_guard(tmp_path, monkeypatch, portable, invalid):
-    from voice_input import desktop, desktop_instance, windows_portable
+    from voice_input import desktop, desktop_instance
+    from voice_input.windows import portable as windows_portable
 
     config = tmp_path / "custom config.toml"
     config.write_text(
@@ -109,6 +110,8 @@ def test_provider_selection_is_lazy(tmp_path, monkeypatch, section, adapter_type
     ('provider = "tinyasr"\nmodel = "en-ru-uk"\n', "language"),
     ('provider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "auto"\n', "language"),
     ('provider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "de"\n', "language"),
+    ('provider = "tinyasr"\nmodel = "fr-de"\nlanguage = "en"\n', "language"),
+    ('provider = "whisper_cpp"\nmodel = "fr-de"\n', "TinyASR pack"),
     ('provider = "tinyasr"\nmodel = "unknown"\nlanguage = "en"\n', "model"),
     ('provider = "tinyasr"\nmodel = "en-ru-uk"\nlanguage = "en"\ndevice = "cpu"\n', "Unknown setting"),
 ])
@@ -117,6 +120,24 @@ def test_invalid_asr_settings(tmp_path, section, error):
     path.write_text(f"[asr]\n{section}\n[cleanup]\nenabled = false\n", encoding="utf-8")
     with pytest.raises(ConfigError, match=error):
         load_config(path)
+
+
+@pytest.mark.parametrize(("model", "language"), [
+    ("en-es-it-pt", "en"), ("en-es-it-pt", "es"), ("en-es-it-pt", "it"), ("en-es-it-pt", "pt"),
+    ("fr-de", "fr"), ("fr-de", "de"),
+    ("pl-cs-sk", "pl"), ("pl-cs-sk", "cs"), ("pl-cs-sk", "sk"),
+    ("nl-sv-no-da-is-af", "nl"), ("nl-sv-no-da-is-af", "sv"), ("nl-sv-no-da-is-af", "no"),
+    ("nl-sv-no-da-is-af", "da"), ("nl-sv-no-da-is-af", "is"), ("nl-sv-no-da-is-af", "af"),
+    ("hu-fi-et", "hu"), ("hu-fi-et", "fi"), ("hu-fi-et", "et"),
+    ("ro-sq", "ro"), ("ro-sq", "sq"),
+])
+def test_new_tinyasr_packs_accept_their_languages(tmp_path, model, language):
+    path = tmp_path / "config.toml"
+    path.write_text(f'[asr]\nprovider = "tinyasr"\nmodel = "{model}"\nlanguage = "{language}"\n'
+                    '[cleanup]\nenabled = false\n', encoding="utf-8")
+    asr = load_config(path).asr
+    assert isinstance(asr, TinyAsrConfig)
+    assert (asr.model, asr.language) == (model, language)
 
 
 def test_cleanup_does_not_initialize_tinyasr(monkeypatch, tmp_path):
@@ -150,6 +171,39 @@ def test_opt_in_and_ipv6_loopback():
     assert cleanup_endpoint("http://[::1]:1234/v1/chat/completions", False).host == "::1"
     url = "https://test.openai.azure.com/openai/deployments/test/chat/completions?api-version=2024-10-21"
     assert cleanup_endpoint(url, True).query == b"api-version=2024-10-21"
+
+
+@pytest.mark.parametrize(("provider", "port"), [
+    ("openai", 1234), ("lm_studio", 1234), ("ollama", 11434),
+    ("llama_cpp", 8080), ("vllm", 8000), ("custom", 1234),
+])
+def test_cleanup_provider_default_and_endpoint_override(tmp_path, provider, port):
+    path = tmp_path / "config.toml"
+    prefix = f'[cleanup]\nprovider = "{provider}"\nmodel = "test"\nsystem_prompt = "Clean."\n'
+    path.write_text(prefix, encoding="utf-8")
+    assert str(load_config(path).cleanup.endpoint) == f"http://127.0.0.1:{port}/v1/chat/completions"
+    path.write_text(prefix + 'endpoint = "http://localhost:4321/prefix/chat/completions?version=1"\n',
+                    encoding="utf-8")
+    assert str(load_config(path).cleanup.endpoint) == "http://localhost:4321/prefix/chat/completions?version=1"
+
+
+@pytest.mark.parametrize("provider", ["lm_studio", "ollama", "llama_cpp", "vllm", "custom"])
+def test_cleanup_provider_never_bypasses_remote_opt_in(tmp_path, provider):
+    path = tmp_path / "config.toml"
+    prefix = (f'[cleanup]\nprovider = "{provider}"\nmodel = "test"\nsystem_prompt = "Clean."\n'
+              'endpoint = "http://192.168.1.20:1234/v1/chat/completions"\n')
+    path.write_text(prefix, encoding="utf-8")
+    with pytest.raises(ConfigError, match="allow_remote"):
+        load_config(path)
+    path.write_text(prefix + "allow_remote = true\n", encoding="utf-8")
+    assert load_config(path).cleanup.endpoint.host == "192.168.1.20"
+
+
+def test_unknown_cleanup_provider_is_rejected(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[cleanup]\nenabled = false\nprovider = "unknown"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="provider"):
+        load_config(path)
 
 
 @pytest.mark.parametrize(("mode", "header", "prefix"), [

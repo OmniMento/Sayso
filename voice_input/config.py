@@ -1,6 +1,5 @@
 """Read and validate the TOML settings before starting the application."""
 
-from dataclasses import dataclass, field
 from ipaddress import ip_address
 import os
 from pathlib import Path
@@ -9,105 +8,13 @@ from tempfile import NamedTemporaryFile
 import tomllib
 
 import httpx
+from pydantic import ValidationError
 
-
-class ConfigError(ValueError):
-    pass
-
-
-@dataclass(frozen=True)
-class Shortcut:
-    modifiers: frozenset[str]
-    letter: str
-
-    @classmethod
-    def parse(cls, text: str) -> "Shortcut":
-        *modifiers, letter = (part.strip().lower() for part in text.split("+"))
-        if (
-            not modifiers
-            or len(modifiers) != len(set(modifiers))
-            or not set(modifiers) <= {"ctrl", "alt", "shift", "cmd"}
-            or not re.fullmatch(r"[a-z]", letter)
-        ):
-            raise ConfigError("Use a shortcut such as Alt+Y: Ctrl, Alt, Shift or Cmd "
-                              "modifier(s) followed by one A–Z letter.")
-        return cls(frozenset(modifiers), letter)
-
-
-@dataclass(frozen=True)
-class Hotkeys:
-    start: Shortcut
-    stop: Shortcut
-    abort: Shortcut
-    enabled: bool
-
-
-@dataclass(frozen=True)
-class Audio:
-    device: int | str | None
-    max_duration_seconds: float
-
-
-@dataclass(frozen=True)
-class WhisperCliConfig:
-    argv: tuple[str, ...]
-    cwd: Path
-    timeout_seconds: float
-    transcript_file: Path | None  # None means stdout.
-
-
-@dataclass(frozen=True)
-class WhisperCppConfig:
-    model: str
-    language: str
-    cache_dir: Path | None = None
-    timeout_seconds: float = 180
-
-
-@dataclass(frozen=True)
-class TinyAsrConfig:
-    model: str
-    language: str
-    timeout_seconds: float
-
-
-AsrConfig = WhisperCppConfig | WhisperCliConfig | TinyAsrConfig
-TINYASR_LANGUAGES = {"en-ru-uk": ("en", "ru", "uk")}
-
-
-@dataclass(frozen=True)
-class Cleanup:
-    enabled: bool
-    model: str
-    endpoint: httpx.URL
-    auth_mode: str
-    auth_env: str
-    timeout_seconds: float
-    temperature: float
-    system_prompt: str
-    user_prefix: str
-    auth_key: str | None = field(default=None, repr=False)
-
-    def auth_headers(self) -> dict[str, str]:
-        if self.auth_mode == "none":
-            return {}
-        token = self.auth_key or os.environ.get(self.auth_env, "")
-        if not token or not all(33 <= ord(char) <= 126 for char in token):
-            if self.auth_key:
-                raise ConfigError("[cleanup].auth_key must be a valid API credential.")
-            raise ConfigError(f"Set {self.auth_env} to a valid API credential.")
-        if self.auth_mode == "bearer":
-            return {"Authorization": f"Bearer {token}"}
-        return {"api-key": token}
-
-
-@dataclass(frozen=True)
-class Config:
-    hotkeys: Hotkeys
-    audio: Audio
-    asr: AsrConfig
-    cleanup: Cleanup
-    auto_update: bool = False
+from .schemas.config import (
+    AsrConfig, Audio, CLEANUP_ENDPOINTS, Cleanup, Config, ConfigError, Hotkeys, Shortcut, TinyAsrConfig,
+    TINYASR_LANGUAGES, WhisperCliConfig, WhisperCppConfig,
+)
+from .schemas.config_input import ConfigInput
 
 
 class Section:
@@ -167,7 +74,7 @@ def cleanup_endpoint(value: str, allow_remote: bool) -> httpx.URL:
 
 
 def load_asr(section: Section, base: Path) -> AsrConfig:
-    from .whisper_assets import MODELS
+    from .asr_assets.whisper import MODELS
 
     default = (
         "whisper_cli" if "argv" in section.values else
@@ -235,9 +142,25 @@ def load_config(path: Path) -> Config:
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"Cannot read config {path} ({type(exc).__name__}). "
                           "Check that it exists and contains valid UTF-8 TOML.") from None
-    if document.keys() - {"hotkeys", "audio", "asr", "cleanup", "updates"}:
-        raise ConfigError("Unknown top-level config setting(s).")
-    base = path.absolute().parent
+    return parse_config(document, path.absolute().parent)
+
+
+def parse_config(document: dict, base: Path) -> Config:
+    """Validate a parsed config, resolving paths relative to its file."""
+    try:
+        document = ConfigInput.model_validate(document).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        error = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+        location = error["loc"]
+        if not location:
+            raise ConfigError("Config must be a table.") from None
+        if error["type"] == "extra_forbidden":
+            if len(location) == 1:
+                raise ConfigError("Unknown top-level config setting(s).") from None
+            raise ConfigError(f"Unknown setting(s) in [{location[0]}]: {location[1]}.") from None
+        if len(location) < 2:
+            raise ConfigError(f"[{location[0]}] must be a table.") from None
+        raise ConfigError(f"Missing or invalid [{location[0]}].{location[1]}.") from None
 
     keys = Section(document, "hotkeys")
     toggle = keys.get("toggle", (str,), "Alt+Y")
@@ -260,7 +183,7 @@ def load_config(path: Path) -> Config:
     asr = load_asr(asr_section, base)
 
     text = Section(document, "cleanup")
-    text.choice("provider", "openai", "openai")
+    cleanup_provider = text.choice("provider", "openai", *CLEANUP_ENDPOINTS)
     enabled = text.get("enabled", (bool,), True)
     model = text.get("model", (str,), "")
     prompt = text.get("system_prompt", (str,), "")
@@ -282,7 +205,7 @@ def load_config(path: Path) -> Config:
     cleanup = Cleanup(
         enabled, model,
         cleanup_endpoint(
-            text.get("endpoint", (str,), "http://127.0.0.1:1234/v1/chat/completions"),
+            text.get("endpoint", (str,), CLEANUP_ENDPOINTS[cleanup_provider]),
             text.get("allow_remote", (bool,), False),
         ),
         auth, auth_env, text.number("timeout_seconds", 30, 0.1, 3600),
